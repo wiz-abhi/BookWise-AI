@@ -19,8 +19,8 @@ Before you begin, make sure you have:
 4. Run the database schema:
 
 ```bash
-# Replace $DATABASE_URL with your actual connection string
-psql "postgresql://neondb_owner:npg_H2FSvoVtnOe3@ep-old-waterfall-a10npwkf-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require" -f backend/src/db/schema.sql
+# Set DATABASE_URL from your Neon connection details before running this.
+psql "$DATABASE_URL" -f backend/src/db/schema.sql
 ```
 
 Or use the Neon SQL Editor in the web console and paste the contents of `backend/src/db/schema.sql`.

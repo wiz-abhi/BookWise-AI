@@ -2,9 +2,11 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { Book as BookType, useChatStore } from '@/lib/store';
+import { useAuth } from '@/app/components/AuthProvider';
+import { getLibrary, canRead, bookStatus, type LibraryBook } from '@/components/library/listing';
+import { useChatStore } from '@/lib/store';
 import { userAPI } from '@/lib/api';
-import { progressAPI, modeAPI } from '@/app/lib/api';
+import { progressAPI } from '@/app/lib/api';
 import {
     BookOpen,
     Plus,
@@ -18,15 +20,33 @@ import {
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 
-export interface EnhancedBook extends BookType {
+interface EnhancedBook extends LibraryBook {
     progress?: { currentPage: number, totalPages: number | null };
     lastRead?: Date;
-    characterCount?: number;
+
 }
 
 export default function LibraryPage() {
     const router = useRouter();
-    const { setSelectedBook, userId } = useChatStore();
+    const { user, loading } = useAuth();
+    useEffect(() => {
+        if (!loading && !user) router.replace('/login');
+    }, [loading, user, router]);
+    return user ? <LibraryContent key={user.id} /> : null;
+}
+
+interface Progress {
+    bookId: string;
+    currentPage: number;
+    totalPages: number | null;
+    lastReadAt: string;
+}
+
+function LibraryContent() {
+    const router = useRouter();
+    const setSelectedBook = useChatStore(s => s.setSelectedBook);
+    const [loadError, setLoadError] = useState(false);
+    const [revision, setRevision] = useState(0);
     const [books, setBooks] = useState<EnhancedBook[]>([]);
     const [loading, setLoading] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
@@ -47,53 +67,49 @@ export default function LibraryPage() {
         return () => window.removeEventListener('mousemove', handleMouseMove);
     }, []);
 
-    const fetchBooks = async () => {
-        try {
-            setLoading(true);
-            const [data, progressData] = await Promise.all([
-                userAPI.getUserLibrary(userId),
-                progressAPI.getAll().catch(() => ({ progress: [] }))
-            ]);
-
-            const progressMap = new Map<string, { currentPage: number, totalPages: number | null, lastReadAt: string }>(
-                progressData.progress?.map((p: any) => [p.bookId, p]) || []
-            );
-
-            // Fetch character counts concurrently for all books
-            const characterCounts = await Promise.all(
-                (data.books || []).map((book: any) => 
-                    modeAPI.getCharacters(book.id)
-                        .then(res => ({ bookId: book.id, count: res.characters?.length || 0 }))
-                        .catch(() => ({ bookId: book.id, count: 0 }))
-                )
-            );
-            const countMap = new Map(characterCounts.map(c => [c.bookId, c.count]));
-
-            const enrichedBooks = (data.books || []).map((book: any) => {
-                const prog = progressMap.get(book.id);
-                return {
-                    ...book,
-                    progress: prog ? { currentPage: prog.currentPage, totalPages: prog.totalPages } : undefined,
-                    lastRead: prog?.lastReadAt ? new Date(prog.lastReadAt) : new Date(book.createdAt),
-                    characterCount: countMap.get(book.id) || 0,
-                };
-            });
-
-            setBooks(enrichedBooks);
-        } catch (error) {
-            console.error('Failed to fetch library:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
     useEffect(() => {
-        fetchBooks();
-    }, [userId]);
+        const controller = new AbortController();
+        const { signal } = controller;
+        let timer: ReturnType<typeof setTimeout>;
+        let retries = 0;
+        async function refresh() {
+            try {
+                const [library, progressData] = await Promise.all([
+                    getLibrary(signal),
+                    progressAPI.getAll().catch(() => ({ progress: [] })),
+                ]);
+                if (signal.aborted) return;
+                const byBook = new Map<string, Progress>(
+                    (progressData.progress || []).map((item: Progress) => [item.bookId, item])
+                );
+                setBooks(library.map(book => {
+                    const progress = byBook.get(book.id);
+                    return {
+                        ...book,
+                        progress,
+                        lastRead: new Date(progress?.lastReadAt || book.createdAt),
+                    };
+                }));
+                setLoadError(false);
+                if (library.some(book => !canRead(book) && book.ingestionStatus !== 'failed') && ++retries < 30) {
+                    timer = setTimeout(refresh, 10_000);
+                }
+            } catch {
+                if (!signal.aborted) setLoadError(true);
+            } finally {
+                if (!signal.aborted) setLoading(false);
+            }
+        }
+        void refresh();
+        return () => {
+            controller.abort();
+            clearTimeout(timer);
+        };
+    }, [revision]);
 
     // Get recently read books
     const recentBooks = [...books]
-        .filter(b => b.progress !== undefined)
+        .filter(b => canRead(b) && b.progress !== undefined)
         .sort((a, b) => (b.lastRead?.getTime() || 0) - (a.lastRead?.getTime() || 0))
         .slice(0, 5);
 
@@ -108,6 +124,7 @@ export default function LibraryPage() {
     });
 
     const handleOpenBook = (book: EnhancedBook) => {
+        if (!canRead(book)) return;
         setSelectedBook(book);
         router.push(`/library/book/${book.id}`);
     };
@@ -118,7 +135,9 @@ export default function LibraryPage() {
 
         try {
             await userAPI.deleteBook(bookId);
-            setBooks(books.filter(b => b.id !== bookId));
+            setBooks(current => current.filter(b => b.id !== bookId));
+            if (useChatStore.getState().selectedBook?.id === bookId) setSelectedBook(null);
+            setRevision(value => value + 1);
         } catch (error) {
             console.error('Failed to delete book:', error);
             alert('Failed to delete book. Please try again.');
@@ -150,7 +169,7 @@ export default function LibraryPage() {
                 <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
                     <div>
                         <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">Library</h1>
-                        <p className="text-gray-400">Your personal collection of knowledge.</p>
+                        <p className="text-gray-400">Shared books and your own reading progress.</p>
                     </div>
 
                     <div className="flex gap-4 w-full md:w-auto">
@@ -258,6 +277,14 @@ export default function LibraryPage() {
                                 </div>
                             ))}
                         </div>
+                    ) : loadError ? (
+                        <div role="alert" className="py-16 text-center text-gray-300">
+                            Could not load the library.
+                            <button className="ml-3 underline" onClick={() => {
+                                setLoading(true);
+                                setRevision(n => n + 1);
+                            }}>Try again</button>
+                        </div>
                     ) : filteredBooks.length === 0 ? (
                         <div className="flex flex-col items-center justify-center py-24 text-center">
                             <BookOpen className="w-16 h-16 text-gray-700 mb-4" />
@@ -286,7 +313,7 @@ export default function LibraryPage() {
                                     key={book.id}
                                     whileHover={{ y: -5 }}
                                     onClick={() => handleOpenBook(book)}
-                                    className="group cursor-pointer"
+                                    className={canRead(book) ? 'group cursor-pointer' : 'group'}
                                 >
                                     <div className="relative aspect-[2/3] mb-4 rounded-lg bg-gray-900 border border-white/10 shadow-lg overflow-hidden transition-all group-hover:shadow-[0_0_30px_-10px_rgba(255,255,255,0.2)]">
                                         {/* Gradient Cover */}
@@ -310,9 +337,10 @@ export default function LibraryPage() {
                                         )}
 
                                         {/* Hover Overlay */}
-                                        <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity backdrop-blur-[2px] flex flex-col items-center justify-center p-4 gap-3">
-                                            <button 
-                                                onClick={(e) => { e.stopPropagation(); router.push(`/book/${book.id}/modes`); }}
+                                        <div className="absolute bottom-0 inset-x-0 md:inset-0 bg-black/70 md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex flex-wrap md:flex-col items-center justify-center p-1 md:p-3 gap-1 md:gap-3">
+                                            {canRead(book) ? <>
+                                            <button
+                                                onClick={(e) => { e.stopPropagation(); setSelectedBook(book); router.push(`/book/${book.id}/modes`); }}
                                                 className="px-4 py-2 bg-gradient-to-r from-amber-500 to-orange-500 text-white text-xs font-bold rounded-full transform scale-90 group-hover:scale-100 transition-all hover:scale-105 flex items-center gap-1.5"
                                             >
                                                 <Compass className="w-3.5 h-3.5" /> Explore
@@ -323,13 +351,14 @@ export default function LibraryPage() {
                                             >
                                                 Read
                                             </button>
-                                            <button
+                                            </> : <p className="text-sm text-amber-300">{bookStatus(book)}</p>}
+                                            {book.isOwner && <button
                                                 onClick={(e) => handleDeleteBook(e, book.id)}
                                                 className="p-2 bg-red-500/20 text-red-500 rounded-full hover:bg-red-500 hover:text-white transition-all transform scale-90 group-hover:scale-100"
                                                 title="Delete Book"
                                             >
                                                 <Trash2 className="w-4 h-4" />
-                                            </button>
+                                            </button>}
                                         </div>
                                     </div>
 
@@ -340,7 +369,7 @@ export default function LibraryPage() {
                                         <p className="text-xs text-gray-500 truncate">
                                             {book.author || 'Unknown'}
                                         </p>
-                                        {book.characterCount ? (
+                                        {!canRead(book) ? <p className="text-xs text-amber-300">{bookStatus(book)}</p> : book.characterCount ? (
                                             <p className="text-[10px] text-gray-600 flex items-center gap-1 mt-1">
                                                 <Users className="w-3 h-3" /> {book.characterCount} characters
                                             </p>

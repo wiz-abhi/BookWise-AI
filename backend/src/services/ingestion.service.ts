@@ -3,188 +3,173 @@ import { downloadFile } from './storage.service';
 import { parseDocument } from './parser.service';
 import { chunkDocument } from './chunking.service';
 import { generateEmbeddings } from './embedding.service';
-import { query } from '../db';
+import { query, transaction } from '../db';
 import { extractCharacters } from './character.service';
 
-// Create Bull queue for ingestion jobs
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-
-// Configure Redis options for Upstash/Production
-const redisOptions = {
-    maxRetriesPerRequest: null, // Required for Bull
-    enableReadyCheck: false,
-    tls: redisUrl.startsWith('rediss://') ? {
-        rejectUnauthorized: false // Necessary for some hosted Redis if certs aren't perfect, or remove if strict security needed
-    } : undefined
-};
-
-// Create Bull queue for ingestion jobs
 const ingestionQueue = new Queue('book-ingestion', redisUrl, {
-    redis: redisOptions
+    redis: {
+        maxRetriesPerRequest: null,
+        enableReadyCheck: false,
+        tls: redisUrl.startsWith('rediss://') ? {} : undefined,
+    },
 });
 
-/**
- * Create an ingestion job
- */
-export async function createIngestionJob(
-    bookId: string,
-    fileUri: string,
-    fileType: string
-): Promise<string> {
-    // Create job record in database
-    const result = await query(
-        `INSERT INTO ingestion_jobs (book_id, status, progress)
-     VALUES ($1, 'pending', 0)
-     RETURNING id`,
-        [bookId]
-    );
-
-    const jobId = result.rows[0].id;
-
-    // Add job to queue
-    await ingestionQueue.add({
-        jobId,
-        bookId,
-        fileUri,
-        fileType,
-    });
-
-    console.log(`📋 Created ingestion job ${jobId} for book ${bookId}`);
-
-    return jobId;
+interface IngestionJob {
+    jobId: string;
+    bookId: string;
+    fileUri: string;
+    fileType: string;
 }
 
-/**
- * Process ingestion job
- */
-ingestionQueue.process(async (job) => {
-    const { jobId, bookId, fileUri, fileType } = job.data;
-
-    console.log(`🔄 Processing ingestion job ${jobId} for book ${bookId}`);
-
+async function within<T>(operation: Promise<T>, ms: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Operation timed out')), ms);
+    });
     try {
-        // Update job status to processing
-        await query(
-            `UPDATE ingestion_jobs SET status = 'processing', updated_at = NOW() WHERE id = $1`,
-            [jobId]
+        return await Promise.race([operation, deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function assertIngestionReady(): Promise<void> {
+    await within(ingestionQueue.isReady().then(() => ingestionQueue.client.ping()), 3_000);
+}
+
+export const QUEUE_UNAVAILABLE = 'Book processing is temporarily unavailable. Please try again later.';
+
+export async function enqueueIngestion(data: IngestionJob): Promise<void> {
+    try {
+        await within(ingestionQueue.add(data, {
+            jobId: data.jobId,
+            removeOnComplete: true,
+            removeOnFail: 100,
+        }), 8_000);
+    } catch {
+        // Redis may have accepted the command before the client timed out.
+        // Never overwrite a worker's claim. A late delivery cannot claim a
+        // failed row, so the caller receives one definitive outcome.
+        const failure = await query(
+            `UPDATE ingestion_jobs SET status = 'failed', error_message = $2, updated_at = NOW()
+             WHERE id = $1 AND status = 'pending' RETURNING id`,
+            [data.jobId, QUEUE_UNAVAILABLE]
         );
+        if (failure.rowCount) throw new Error(QUEUE_UNAVAILABLE);
+    }
+}
 
-        // Step 1: Download file from storage
-        console.log(`📥 Downloading file: ${fileUri}`);
-        const fileBuffer = await downloadFile(fileUri);
-        await updateJobProgress(jobId, 10);
+async function progress(jobId: string, value: number): Promise<void> {
+    await query(
+        `UPDATE ingestion_jobs SET progress = $2, updated_at = NOW()
+         WHERE id = $1 AND status = 'processing'`, [jobId, value]
+    );
+}
 
-        // Step 2: Parse document
-        console.log(`📄 Parsing ${fileType} document`);
-        const parsedDoc = await parseDocument(fileBuffer, fileType);
-        await updateJobProgress(jobId, 30);
-
-        // Update book metadata
-        await query(
-            `UPDATE books SET 
-        title = COALESCE(NULLIF(title, ''), $1),
-        author = COALESCE(author, $2),
-        total_pages = $3,
-        chapters = $4
-       WHERE id = $5`,
-            [
-                parsedDoc.metadata.title || 'Untitled',
-                parsedDoc.metadata.author,
-                parsedDoc.metadata.totalPages,
-                JSON.stringify(parsedDoc.pages.map(p => ({ page: p.pageNumber, chapter: p.chapter }))),
-                bookId,
-            ]
+ingestionQueue.process(async job => {
+    const { jobId, bookId, fileUri, fileType }: IngestionJob = job.data;
+    let message = 'Could not read the uploaded file.';
+    try {
+        const claim = await query(
+            `UPDATE ingestion_jobs SET status = 'processing', updated_at = NOW()
+             WHERE id = $1 AND book_id = $2 AND status IN ('pending', 'processing') RETURNING id`,
+            [jobId, bookId]
         );
+        if (!claim.rowCount) return;
 
-        // Step 3: Chunk text
-        console.log(`✂️ Chunking text into overlapping windows`);
-        const chunks = chunkDocument(parsedDoc.pages, 400, 20);
-        await updateJobProgress(jobId, 50);
-
-        console.log(`📦 Created ${chunks.length} chunks`);
-
-        // Update total chunks in job
-        await query(
-            `UPDATE ingestion_jobs SET total_chunks = $1 WHERE id = $2`,
-            [chunks.length, jobId]
-        );
-
-        // Step 4: Generate embeddings
-        console.log(`🧠 Generating embeddings for ${chunks.length} chunks`);
-        const texts = chunks.map(c => c.text);
-        const embeddings = await generateEmbeddings(texts);
-        await updateJobProgress(jobId, 80);
-
-        // Step 5: Store chunks and embeddings in database
-        console.log(`💾 Storing chunks in database`);
-
-        for (let i = 0; i < chunks.length; i++) {
-            const chunk = chunks[i];
-            const embedding = embeddings[i];
-
-            await query(
-                `INSERT INTO chunks (book_id, chapter, page, chunk_index, text, embedding, metadata)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-                [
-                    bookId,
-                    chunk.chapter || null,
-                    chunk.page || null,
-                    chunk.chunkIndex,
-                    chunk.text,
-                    JSON.stringify(embedding), // pgvector will handle the conversion
-                    JSON.stringify(chunk.metadata || {}),
-                ]
-            );
-
-            // Update progress periodically
-            if (i % 10 === 0) {
-                const progress = 80 + Math.floor((i / chunks.length) * 20);
-                await updateJobProgress(jobId, progress);
-            }
+        const buffer = await downloadFile(fileUri);
+        await progress(jobId, 10);
+        const doc = await parseDocument(buffer, fileType).catch(error => {
+            message = error.message;
+            throw error;
+        });
+        await progress(jobId, 30);
+        const chunks = chunkDocument(doc.pages, 400, 20);
+        if (!chunks.length) {
+            message = 'No searchable text was found in this book.';
+            throw new Error(message);
         }
 
-        // Mark job as completed
         await query(
-            `UPDATE ingestion_jobs SET status = 'completed', progress = 100, updated_at = NOW() WHERE id = $1`,
-            [jobId]
+            `UPDATE ingestion_jobs SET total_chunks = $2, progress = 50, updated_at = NOW() WHERE id = $1`,
+            [jobId, chunks.length]
         );
-
-        console.log(`✅ Ingestion job ${jobId} completed successfully`);
-
-        // Trigger character extraction asynchronously (don't block ingestion completion)
-        extractCharacters(bookId).catch(err => {
-            console.error(`⚠️ Background character extraction failed for book ${bookId}:`, err.message);
+        message = 'Could not generate the book index. Please try again later.';
+        let previous = 50;
+        const embeddings = await generateEmbeddings(chunks.map(c => c.text), async count => {
+            const next = 50 + Math.floor(count / chunks.length * 30);
+            if (next > previous) await progress(jobId, next);
+            previous = next;
+        }).catch(error => {
+            if (error.message?.startsWith('Embedding quota')) message = error.message;
+            throw error;
         });
-    } catch (error: any) {
-        console.error(`❌ Ingestion job ${jobId} failed:`, error);
+        if (embeddings.length !== chunks.length) throw new Error('Incomplete embedding batch');
 
-        // Mark job as failed
+        // Publish book metadata and all chunks together. Replacing the index
+        // also makes Bull redelivery after worker interruption idempotent.
+        message = 'Could not save the book index. Please try again later.';
+        await transaction(async client => {
+            const current = await client.query(
+                'SELECT status FROM ingestion_jobs WHERE id = $1 FOR UPDATE', [jobId]
+            );
+            if (current.rows[0]?.status !== 'processing') throw new Error('Job is no longer active');
+            await client.query(
+                `UPDATE books SET title = COALESCE(NULLIF(title, ''), $1), author = COALESCE(author, $2),
+                    total_pages = $3, chapters = $4 WHERE id = $5`,
+                [doc.metadata.title || 'Untitled', doc.metadata.author, doc.metadata.totalPages,
+                    JSON.stringify(doc.pages.map(p => ({ page: p.pageNumber, chapter: p.chapter }))), bookId]
+            );
+            await client.query('DELETE FROM chunks WHERE book_id = $1', [bookId]);
+            for (let i = 0; i < chunks.length; i += 100) {
+                const rows = chunks.slice(i, i + 100).map((chunk, offset) => ({
+                    chapter: chunk.chapter, page: chunk.page, chunk_index: chunk.chunkIndex,
+                    body: chunk.text, embedding: JSON.stringify(embeddings[i + offset]),
+                    metadata: chunk.metadata || {},
+                }));
+                await client.query(
+                    `INSERT INTO chunks (book_id, chapter, page, chunk_index, text, embedding, metadata)
+                     SELECT $1, chapter, page, chunk_index, body, embedding::vector, metadata
+                     FROM jsonb_to_recordset($2::jsonb) AS r(
+                        chapter text, page integer, chunk_index integer, body text, embedding text, metadata jsonb
+                     )`, [bookId, JSON.stringify(rows)]
+                );
+            }
+            await client.query(
+                'UPDATE ingestion_jobs SET progress = 95, updated_at = NOW() WHERE id = $1', [jobId]
+            );
+        });
+
+        // Character enrichment is optional. Bound the wait, but give the
+        // immediate post-upload conversation a chance to see its cast.
+        try {
+            await within(extractCharacters(bookId), 45_000);
+        } catch {
+            console.warn('Character extraction did not finish for job', jobId);
+        }
         await query(
-            `UPDATE ingestion_jobs SET status = 'failed', error_message = $1, updated_at = NOW() WHERE id = $2`,
-            [error.message, jobId]
+            `UPDATE ingestion_jobs SET status = 'completed', progress = 100, updated_at = NOW()
+             WHERE id = $1 AND status = 'processing'`, [jobId]
         );
-
+    } catch (error) {
+        await query(
+            `UPDATE ingestion_jobs SET status = 'failed', error_message = $1, updated_at = NOW()
+             WHERE id = $2 AND status IN ('pending', 'processing')`, [message, jobId]
+        );
         throw error;
     }
 });
 
-/**
- * Update job progress
- */
-async function updateJobProgress(jobId: string, progress: number): Promise<void> {
-    await query(
-        `UPDATE ingestion_jobs SET progress = $1, updated_at = NOW() WHERE id = $2`,
-        [progress, jobId]
-    );
-}
-
-// Log queue events
-ingestionQueue.on('completed', (job) => {
-    console.log(`✅ Job ${job.id} completed`);
-});
-
-ingestionQueue.on('failed', (job, err) => {
-    console.error(`❌ Job ${job?.id} failed:`, err.message);
+ingestionQueue.on('error', () => console.warn('Ingestion queue connection error'));
+ingestionQueue.on('failed', job => {
+    // Bull can fail a stalled job outside the worker's own try/catch.
+    if (!job?.data?.jobId) return;
+    query(
+        `UPDATE ingestion_jobs SET status = 'failed', error_message = $2, updated_at = NOW()
+         WHERE id = $1 AND status IN ('pending', 'processing')`,
+        [job.data.jobId, 'Book processing was interrupted. Please try again.']
+    ).catch(() => console.error('Could not persist failed job', job.id));
 });
 
 export default ingestionQueue;

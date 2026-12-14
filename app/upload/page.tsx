@@ -2,17 +2,18 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useDropzone } from 'react-dropzone';
-import { uploadAPI } from '@/lib/api';
+import { isAxiosError } from 'axios';
 import { useChatStore } from '@/lib/store';
+import { uploadAPI } from '@/lib/api';
+import { type ProcessingState, watchIngestion } from '@/components/library/ingestion';
+import type { UploadResponse } from '@/lib/api';
 import { Upload, FileText, Loader2, CheckCircle2, XCircle, BookOpen, Sparkles, ArrowRight } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { useAuth } from '../components/AuthProvider';
 
 export default function UploadPage() {
     const router = useRouter();
-    const { isAuthenticated, loading: authLoading } = useAuth();
-    const { userId, setSelectedBook } = useChatStore();
+    const { user, isAuthenticated, loading: authLoading } = useAuth();
 
     useEffect(() => {
         if (!authLoading && !isAuthenticated) {
@@ -28,16 +29,36 @@ export default function UploadPage() {
         );
     }
 
-    if (!isAuthenticated) return null;
+    return user ? <UploadForm key={user.id} userId={user.id} /> : null;
+}
+
+// Only mounted after auth hydration. Store the job ID (not the file) per account/tab.
+function UploadForm({ userId }: { userId: string }) {
+    const router = useRouter();
+    const storageKey = `bookwise:ingestion:${userId}`;
     const [uploading, setUploading] = useState(false);
-    const [ingestionStatus, setIngestionStatus] = useState<{
-        jobId: string;
-        status: string;
-        progress: number;
-    } | null>(null);
+    const [ingestionStatus, setIngestionStatus] = useState<ProcessingState | null>(() => {
+        try {
+            const jobId = sessionStorage.getItem(storageKey);
+            return jobId ? { jobId, status: 'processing', progress: 0 } : null;
+        } catch {
+            return null;
+        }
+    });
     const [error, setError] = useState<string | null>(null);
-    const [uploadedBook, setUploadedBook] = useState<any>(null);
+    const [uploadedBook, setUploadedBook] = useState<UploadResponse['book'] | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
+    const activeJobId = ingestionStatus?.status === 'processing' ? ingestionStatus.jobId : null;
+
+    useEffect(() => {
+        if (!activeJobId) return;
+        return watchIngestion(activeJobId, (state) => {
+            if (state.status === 'completed' || state.status === 'failed') {
+                try { sessionStorage.removeItem(storageKey); } catch { /* Storage disabled */ }
+            }
+            setIngestionStatus(state);
+        });
+    }, [activeJobId, storageKey]);
 
     // Mouse tracking for spotlight effect
     useEffect(() => {
@@ -57,7 +78,7 @@ export default function UploadPage() {
 
     const onDrop = useCallback(async (acceptedFiles: File[]) => {
         const file = acceptedFiles[0];
-        if (!file) return;
+        if (!file || uploading || ingestionStatus?.status === 'processing' || ingestionStatus?.status === 'paused') return;
 
         setUploading(true);
         setError(null);
@@ -70,50 +91,23 @@ export default function UploadPage() {
                 title: file.name.replace(/\.[^/.]+$/, ''),
             });
 
+            if (!response.ingestionJobId || !response.book?.id) throw new Error('Invalid upload response');
+            try { sessionStorage.setItem(storageKey, response.ingestionJobId); } catch { /* Storage disabled */ }
             setUploadedBook(response.book);
             setIngestionStatus({
                 jobId: response.ingestionJobId,
                 status: 'processing',
                 progress: 0,
             });
-
-            // Poll for ingestion status
-            const pollInterval = setInterval(async () => {
-                try {
-                    const status = await uploadAPI.getIngestionStatus(response.ingestionJobId);
-                    setIngestionStatus({
-                        jobId: status.jobId,
-                        status: status.status,
-                        progress: status.progress,
-                    });
-
-                    if (status.status === 'completed' || status.status === 'failed') {
-                        clearInterval(pollInterval);
-                        setUploading(false);
-
-                        if (status.status === 'completed') {
-                            // Set as selected book
-                            setSelectedBook({
-                                id: response.book.id,
-                                title: response.book.title,
-                                author: response.book.author,
-                                language: 'en',
-                                totalPages: null,
-                                createdAt: response.book.createdAt,
-                            });
-                        }
-                    }
-                } catch (err) {
-                    clearInterval(pollInterval);
-                    setError('Failed to check ingestion status');
-                    setUploading(false);
-                }
-            }, 2000);
-        } catch (err: any) {
-            setError(err.response?.data?.message || 'Failed to upload file');
+        } catch (uploadError) {
+            const status = isAxiosError(uploadError) ? uploadError.response?.status : undefined;
+            setError(status === 503 ? 'Book processing is temporarily unavailable. Please try again later.'
+                : status === 413 ? 'Choose a book of 100 MB or less.'
+                : 'Upload failed. Check the file and your connection, then try again.');
+        } finally {
             setUploading(false);
         }
-    }, [userId, setSelectedBook]);
+    }, [userId, storageKey, uploading, ingestionStatus?.status]);
 
     const { getRootProps, getInputProps, isDragActive } = useDropzone({
         onDrop,
@@ -123,15 +117,18 @@ export default function UploadPage() {
             'text/plain': ['.txt'],
         },
         maxFiles: 1,
-        disabled: uploading,
+        maxSize: 100 * 1024 * 1024,
+        onDropRejected: () => setError('Choose one PDF, EPUB or TXT file up to 100 MB.'),
+        disabled: uploading || ingestionStatus?.status === 'processing' || ingestionStatus?.status === 'paused',
     });
 
     const handleStartChat = () => {
-        if (uploadedBook?.id) {
-            router.push(`/book/${uploadedBook.id}/modes`);
-        } else {
-            router.push('/library');
+        const id = ingestionStatus?.bookId;
+        if (id && uploadedBook?.id === id) {
+            const { setSelectedBook } = useChatStore.getState();
+            setSelectedBook({ ...uploadedBook, language: 'en', totalPages: null });
         }
+        router.push(id ? `/book/${id}/modes` : '/library');
     };
 
     return (
@@ -152,7 +149,7 @@ export default function UploadPage() {
                         Upload Your Book
                     </h1>
                     <p className="text-gray-400 font-light text-lg max-w-xl mx-auto">
-                        Add PDF, EPUB, or TXT files to your library. We'll process them instantly for AI-powered conversations.
+                        Add PDF, EPUB, or TXT files to your library. Processing may take a few minutes.
                     </p>
                 </div>
 
@@ -212,7 +209,7 @@ export default function UploadPage() {
                                     <div className="w-16 h-16 rounded-full bg-emerald-500/20 flex items-center justify-center border border-emerald-500/30">
                                         <CheckCircle2 className="w-8 h-8 text-emerald-400" />
                                     </div>
-                                ) : ingestionStatus.status === 'failed' ? (
+                                ) : ingestionStatus.status === 'failed' || ingestionStatus.status === 'paused' ? (
                                     <div className="w-16 h-16 rounded-full bg-red-500/20 flex items-center justify-center border border-red-500/30">
                                         <XCircle className="w-8 h-8 text-red-400" />
                                     </div>
@@ -230,7 +227,7 @@ export default function UploadPage() {
                                             ? 'Book Processed Successfully!'
                                             : ingestionStatus.status === 'failed'
                                                 ? 'Processing Failed'
-                                                : 'Analyze & Ingest...'}
+                                                : ingestionStatus.status === 'paused' ? 'Status checks paused' : 'Processing your book…'}
                                     </h3>
                                     {uploadedBook && (
                                         <div className="flex items-center gap-2 text-sm text-gray-400">
@@ -273,10 +270,24 @@ export default function UploadPage() {
                                     </div>
                                 )}
 
+                                {ingestionStatus.status === 'paused' && (
+                                    <div role="status" className="space-y-3 text-sm">
+                                        <p>Your upload was accepted. Processing may still be running.</p>
+                                        <button className="text-indigo-300 underline" onClick={() =>
+                                            setIngestionStatus({ ...ingestionStatus, status: 'processing' })
+                                        }>Resume status checks</button>
+                                        <button className="ml-4 underline" onClick={() => {
+                                            try { sessionStorage.removeItem(storageKey); } catch { /* Storage disabled */ }
+                                            setIngestionStatus(null);
+                                            setUploadedBook(null);
+                                        }}>Upload another book</button>
+                                    </div>
+                                )}
+
                                 {ingestionStatus.status === 'failed' && (
                                     <div className="pt-2">
                                         <p className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 p-3 rounded-lg">
-                                            {error || "An error occurred during processing. Please try again."}
+                                            {ingestionStatus.errorMessage || "An error occurred during processing. Please try again."}
                                         </p>
                                         <button
                                             onClick={() => setIngestionStatus(null)}
@@ -301,7 +312,7 @@ export default function UploadPage() {
             </div>
 
             <div className="absolute bottom-8 text-xs text-gray-600 font-mono">
-                SECURE UPLOAD • ENCRYPTED STORAGE
+                PDF • EPUB • TXT
             </div>
         </div>
     );

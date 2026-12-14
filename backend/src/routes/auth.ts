@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
 import { query } from '../db';
-import { generateToken } from '../middleware/auth';
+import { authenticateToken, generateToken } from '../middleware/auth';
 
 const router = Router();
 
@@ -125,25 +125,12 @@ router.post('/login', async (req: Request, res: Response) => {
  * GET /api/auth/me
  * Get current user info (requires authentication)
  */
-router.get('/me', async (req: Request, res: Response) => {
+router.get('/me', authenticateToken, async (req: Request, res: Response) => {
     try {
-        // This would require the authenticateToken middleware
-        const authHeader = req.headers['authorization'];
-        const token = authHeader && authHeader.split(' ')[1];
-
-        if (!token) {
-            return res.status(401).json({ error: 'Access token required' });
-        }
-
-        const jwt = require('jsonwebtoken');
-        const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-this-in-production';
-
-        const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; email: string };
-
         // Get user details
         const result = await query(
             'SELECT id, email, name, preferences, created_at FROM users WHERE id = $1',
-            [decoded.userId]
+            [req.user!.userId]
         );
 
         if (result.rows.length === 0) {

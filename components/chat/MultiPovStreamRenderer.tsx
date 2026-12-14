@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 
 interface MultiPovStreamRendererProps {
@@ -13,47 +13,30 @@ interface PovTab {
 }
 
 export function MultiPovStreamRenderer({ content }: MultiPovStreamRendererProps) {
-    const [tabs, setTabs] = useState<PovTab[]>([]);
-    const [activeTab, setActiveTab] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (!content) return;
-
-        // Split by "### POV: "
-        const parts = content.split('### POV: ');
-        const newTabs: PovTab[] = [];
-
-        parts.forEach(part => {
-            if (!part.trim()) return;
-            const lines = part.split('\n');
-            const character = lines[0].trim();
-            const text = lines.slice(1).join('\n').trim();
-            
-            if (character) {
-                newTabs.push({ character, text });
-            }
-        });
-
-        setTabs(newTabs);
-        
-        // Auto-select first tab if none selected
-        if (newTabs.length > 0 && !activeTab) {
-            setActiveTab(newTabs[0].character);
-        }
-    }, [content]);
-
+    const [selectedTab, setActiveTab] = useState<string | null>(null);
     if (!content) return null;
-    
-    // If we haven't matched any tabs yet, just show a loading or parsing state
-    if (tabs.length === 0) {
+
+    // Accept the previous "Through …'s Eyes" format too. Never use a preamble
+    // or an error message as the character name.
+    const normalized = content.trim().replace(/^###[ \t]+Through (.+?)['’]s Eyes[ \t]*$/gim, '### POV: $1');
+    const [intro, ...sections] = normalized.split(/^###[ \t]+POV:[ \t]*/im);
+    const tabs: PovTab[] = sections.map(section => {
+        const [name, ...lines] = section.split('\n');
+        return { character: name.trim(), text: lines.join('\n').trim() };
+    });
+
+    if (intro || !tabs.length || tabs.some(tab => !tab.character || !tab.text)
+        || new Set(tabs.map(tab => tab.character)).size !== tabs.length) {
         return (
-            <div className="flex justify-center items-center h-32 animate-pulse">
-                <span className="text-indigo-400/50 italic text-sm">Synchronizing perspectives...</span>
+            <div className="prose prose-invert break-words max-w-3xl mx-auto">
+                <ReactMarkdown disallowedElements={['img']}>{content}</ReactMarkdown>
             </div>
         );
     }
 
-    const activeContent = tabs.find(t => t.character === activeTab)?.text || tabs[0]?.text;
+    const active = tabs.find(tab => tab.character === selectedTab) || tabs[0];
+    const activeTab = active.character;
+    const activeContent = active.text;
 
     return (
         <div className="flex flex-col h-full space-y-4 animate-fade-in w-full max-w-3xl mx-auto">
@@ -93,7 +76,7 @@ export function MultiPovStreamRenderer({ content }: MultiPovStreamRendererProps)
                 </div>
                 
                 <div className="prose prose-sm sm:prose-base prose-invert max-w-none prose-p:leading-relaxed prose-p:text-gray-300 font-serif">
-                    <ReactMarkdown>{activeContent}</ReactMarkdown>
+                    <ReactMarkdown disallowedElements={['img']}>{activeContent}</ReactMarkdown>
                 </div>
             </div>
         </div>

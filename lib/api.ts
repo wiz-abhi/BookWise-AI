@@ -20,6 +20,15 @@ api.interceptors.request.use((config) => {
     return config;
 });
 
+api.interceptors.response.use(response => response, (error: unknown) => {
+    if (typeof window !== 'undefined' && axios.isAxiosError(error) && error.response?.status === 401) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        if (window.location.pathname !== '/login') window.location.assign('/login');
+    }
+    return Promise.reject(error);
+});
+
 export interface QueryRequest {
     query: string;
     userId?: string;

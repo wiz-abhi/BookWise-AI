@@ -1,18 +1,20 @@
--- Migration: Change conversations.id from UUID to VARCHAR(255)
--- This allows the frontend to use custom string-based conversation IDs
+-- Old installations generated UUIDs; the frontend also supplies custom
+-- string IDs. Convert in place, preserving every ID, message and index.
+-- An incompatible external dependency must abort, not be cascaded away.
+DO $migration$
+DECLARE
+  id_type text;
+BEGIN
+  SELECT format_type(atttypid, atttypmod) INTO id_type
+  FROM pg_attribute
+  WHERE attrelid = 'public.conversations'::regclass AND attname = 'id' AND NOT attisdropped;
 
--- Step 1: Drop the existing conversations table (if you have important data, backup first!)
-DROP TABLE IF EXISTS conversations CASCADE;
-
--- Step 2: Recreate the conversations table with VARCHAR id
-CREATE TABLE conversations (
-  id VARCHAR(255) PRIMARY KEY,
-  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-  title VARCHAR(255),
-  messages JSONB DEFAULT '[]',
-  created_at TIMESTAMP DEFAULT NOW(),
-  updated_at TIMESTAMP DEFAULT NOW()
-);
-
--- Step 3: Recreate the index
-CREATE INDEX IF NOT EXISTS idx_conversations_user_id ON conversations(user_id);
+  IF id_type = 'uuid' THEN
+    ALTER TABLE public.conversations ALTER COLUMN id DROP DEFAULT;
+    ALTER TABLE public.conversations ALTER COLUMN id TYPE varchar(255) USING id::text;
+    ALTER TABLE public.conversations ALTER COLUMN id SET DEFAULT gen_random_uuid()::text;
+  ELSIF id_type IS NULL OR id_type NOT IN ('text', 'character varying', 'character varying(255)') THEN
+    RAISE EXCEPTION 'Unsupported conversations.id type: %', id_type;
+  END IF;
+END
+$migration$;

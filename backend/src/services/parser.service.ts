@@ -22,173 +22,106 @@ export interface PageContent {
     chapter?: string;
 }
 
-/**
- * Parse PDF file
- */
-export async function parsePDF(buffer: Buffer): Promise<ParsedDocument> {
-    try {
-        const data = await pdfParse(buffer);
-
-        // Extract pages (pdf-parse doesn't give per-page text by default)
-        // We'll split by page breaks or use the full text
-        const pages: PageContent[] = [];
-        const totalPages = data.numpages;
-
-        // Simple approach: split text evenly (in production, use a better PDF library)
-        const textLength = data.text.length;
-        const charsPerPage = Math.ceil(textLength / totalPages);
-
-        for (let i = 0; i < totalPages; i++) {
-            const start = i * charsPerPage;
-            const end = Math.min((i + 1) * charsPerPage, textLength);
-            pages.push({
-                pageNumber: i + 1,
-                text: data.text.substring(start, end).trim(),
-            });
-        }
-
-        return {
-            text: data.text,
-            pages,
-            metadata: {
-                title: data.info?.Title,
-                author: data.info?.Author,
-                totalPages: data.numpages,
-            },
-        };
-    } catch (error) {
-        console.error('PDF parsing error:', error);
-        throw new Error('Failed to parse PDF file');
+function ensureReadable(doc: ParsedDocument, type: string): ParsedDocument {
+    if (!doc.pages.some(page => page.text.trim())) {
+        throw new Error(type === 'pdf'
+            ? 'No readable text found in this PDF. For scanned pages, run OCR and upload a searchable PDF.'
+            : 'No readable text found in this document.');
     }
+    return doc;
 }
 
-/**
- * Parse EPUB file
- */
-export async function parseEPUB(buffer: Buffer): Promise<ParsedDocument> {
-    const tempFilePath = path.join(os.tmpdir(), `epub-${Date.now()}-${Math.random().toString(36).substring(7)}.epub`);
+// pdf-parse 1.x's typings only mention Buffer, but its bundled pdf.js needs
+// Uint8Array.slice() copy semantics; Node Buffer.slice() returns a shared view.
+const parseBytes = pdfParse as (bytes: Uint8Array, options: pdfParse.Options) => Promise<pdfParse.Result>;
 
+export async function parsePDF(buffer: Buffer): Promise<ParsedDocument> {
+    const pages = new Map<number, PageContent>();
+    let data: pdfParse.Result;
+    try {
+        data = await parseBytes(new Uint8Array(buffer), {
+            async pagerender(page) {
+                const { items } = await page.getTextContent({ normalizeWhitespace: true });
+                let previousY: number | undefined;
+                let text = '';
+                for (const item of items) {
+                    const y = item.transform[5];
+                    if (previousY !== undefined && previousY !== y) text += '\n';
+                    text += item.str;
+                    previousY = y;
+                }
+                text = text.replace(/\0/g, '').trim();
+                pages.set(page.pageNumber, { pageNumber: page.pageNumber, text });
+                return text;
+            },
+        });
+    } catch {
+        throw new Error('Failed to parse PDF. Upload a valid, unlocked PDF.');
+    }
+
+    // pdf-parse catches individual page errors silently. A missed callback
+    // is different from a successfully extracted blank page.
+    if (pages.size !== data.numpages) {
+        throw new Error('Could not extract all PDF pages. Please re-export the PDF and try again.');
+    }
+    return ensureReadable({
+        text: data.text,
+        pages: Array.from(pages.values()).sort((a, b) => a.pageNumber - b.pageNumber),
+        metadata: {
+            title: data.info?.Title,
+            author: data.info?.Author,
+            totalPages: data.numpages,
+        },
+    }, 'pdf');
+}
+
+export async function parseEPUB(buffer: Buffer): Promise<ParsedDocument> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bookwise-'));
+    const tempFilePath = path.join(dir, 'book.epub');
+    const pages: PageContent[] = [];
+    let metadata: ParsedDocument['metadata'];
     try {
         await fs.writeFile(tempFilePath, buffer);
-
-        return await new Promise((resolve, reject) => {
-            try {
-                const epub = new EPub(tempFilePath);
-
-                epub.on('end', async () => {
-                    const pages: PageContent[] = [];
-                    let fullText = '';
-                    let pageNumber = 1;
-
-                    // Get all chapters
-                    const flow = epub.flow;
-
-                    for (const chapter of flow) {
-                        if (!chapter.id) continue;
-
-                        const getChapterAsync = promisify(epub.getChapter.bind(epub));
-                        const chapterText = await getChapterAsync(chapter.id);
-
-                        if (!chapterText) continue;
-
-                        // Remove HTML tags
-                        const cleanText = chapterText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-
-                        if (cleanText.length > 0) {
-                            pages.push({
-                                pageNumber: pageNumber++,
-                                text: cleanText,
-                                chapter: chapter.title,
-                            });
-                            fullText += cleanText + '\n\n';
-                        }
-                    }
-
-                    resolve({
-                        text: fullText,
-                        pages,
-                        metadata: {
-                            title: epub.metadata.title,
-                            author: epub.metadata.creator,
-                            totalPages: pages.length,
-                            language: epub.metadata.language,
-                        },
-                    });
-                });
-
-                epub.on('error', (error) => {
-                    console.error('EPUB parsing error (event):', error);
-                    reject(new Error('Failed to parse EPUB file'));
-                });
-
-                epub.parse();
-            } catch (error) {
-                console.error('EPUB parsing error (sync):', error);
-                reject(new Error('Failed to parse EPUB file'));
-            }
-        });
-    } catch (error) {
-        throw error;
-    } finally {
-        // Clean up temp file
-        try {
-            await fs.unlink(tempFilePath);
-        } catch (e) {
-            console.warn('Failed to cleanup temp EPUB file:', e);
+        // Await chapter reads outside of the event handler so a rejection
+        // fails the ingestion job and always reaches the cleanup below.
+        const epub = await EPub.createAsync(tempFilePath);
+        const getChapter = promisify(epub.getChapter.bind(epub));
+        for (const chapter of epub.flow) {
+            if (!chapter.id) continue;
+            const html = await getChapter(chapter.id);
+            const text = html?.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+            if (text) pages.push({ pageNumber: pages.length + 1, text, chapter: chapter.title });
         }
-    }
-}
-
-/**
- * Parse TXT file
- */
-export async function parseTXT(buffer: Buffer): Promise<ParsedDocument> {
-    try {
-        const text = buffer.toString('utf-8');
-
-        // Split into pages (approximate 500 words per page)
-        const words = text.split(/\s+/);
-        const wordsPerPage = 500;
-        const pages: PageContent[] = [];
-
-        for (let i = 0; i < words.length; i += wordsPerPage) {
-            const pageWords = words.slice(i, i + wordsPerPage);
-            pages.push({
-                pageNumber: Math.floor(i / wordsPerPage) + 1,
-                text: pageWords.join(' '),
-            });
-        }
-
-        return {
-            text,
-            pages,
-            metadata: {
-                totalPages: pages.length,
-            },
+        metadata = {
+            title: epub.metadata.title,
+            author: epub.metadata.creator,
+            totalPages: pages.length,
+            language: epub.metadata.language,
         };
-    } catch (error) {
-        console.error('TXT parsing error:', error);
-        throw new Error('Failed to parse TXT file');
+    } catch {
+        throw new Error('Failed to read EPUB or one of its chapters.');
+    } finally {
+        await fs.rm(dir, { recursive: true, force: true });
     }
+    return ensureReadable({ text: pages.map(page => page.text).join('\n\n'), pages, metadata }, 'epub');
 }
 
-/**
- * Parse document based on file type
- */
-export async function parseDocument(
-    buffer: Buffer,
-    fileType: string
-): Promise<ParsedDocument> {
-    const type = fileType.toLowerCase();
+/** TXT has no physical pages. Use stable 500-word sections for navigation. */
+export async function parseTXT(buffer: Buffer): Promise<ParsedDocument> {
+    const text = buffer.toString('utf-8').trim();
+    const words = text.split(/\s+/);
+    const pages: PageContent[] = [];
+    for (let i = 0; i < words.length; i += 500) {
+        pages.push({ pageNumber: pages.length + 1, text: words.slice(i, i + 500).join(' ') });
+    }
+    return ensureReadable({ text, pages, metadata: { totalPages: pages.length } }, 'txt');
+}
 
-    switch (type) {
-        case 'pdf':
-            return await parsePDF(buffer);
-        case 'epub':
-            return await parseEPUB(buffer);
-        case 'txt':
-            return await parseTXT(buffer);
-        default:
-            throw new Error(`Unsupported file type: ${fileType}`);
+export async function parseDocument(buffer: Buffer, fileType: string): Promise<ParsedDocument> {
+    switch (fileType.toLowerCase()) {
+        case 'pdf': return parsePDF(buffer);
+        case 'epub': return parseEPUB(buffer);
+        case 'txt': return parseTXT(buffer);
+        default: throw new Error('Unsupported file type');
     }
 }

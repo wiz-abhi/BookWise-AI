@@ -1,6 +1,5 @@
 'use client';
 
-import { useState, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Zap } from 'lucide-react';
 
@@ -9,31 +8,16 @@ interface WhatIfStreamRendererProps {
 }
 
 export function WhatIfStreamRenderer({ content }: WhatIfStreamRendererProps) {
-    const [canon, setCanon] = useState('');
-    const [alternate, setAlternate] = useState('');
-
-    useEffect(() => {
-        if (!content) return;
-
-        // Parse Canon
-        const canonMatch = content.match(/### CANON([\s\S]*?)(?=### ALTERNATE|$)/);
-        if (canonMatch) {
-            setCanon(canonMatch[1].trim());
-        }
-
-        // Parse Alternate
-        const altMatch = content.match(/### ALTERNATE([\s\S]*)/);
-        if (altMatch) {
-            setAlternate(altMatch[1].trim());
-        }
-    }, [content]);
-
     if (!content) return null;
 
-    if (!canon && !alternate) {
+    const match = content.trim().match(/^### CANON[ \t]*\r?\n([\s\S]*?)\r?\n### ALTERNATE[ \t]*\r?\n([\s\S]+)$/i);
+    const canon = match?.[1].trim();
+    const alternate = match?.[2].trim();
+    // Keep partial, unstructured and error responses readable without stale panels.
+    if (!canon || !alternate) {
         return (
-            <div className="flex justify-center items-center h-32 animate-pulse">
-                <span className="text-amber-500/50 italic text-sm">Simulating alternate timelines...</span>
+            <div className="prose prose-invert break-words max-w-3xl mx-auto">
+                <ReactMarkdown disallowedElements={['img']}>{content}</ReactMarkdown>
             </div>
         );
     }
@@ -49,7 +33,7 @@ export function WhatIfStreamRenderer({ content }: WhatIfStreamRendererProps) {
                     <h3 className="text-xl font-serif text-gray-300">What actually happened</h3>
                 </div>
                 <div className="prose prose-sm sm:prose-base prose-invert max-w-none prose-p:leading-relaxed prose-p:text-gray-400 font-serif flex-1">
-                    <ReactMarkdown>{canon}</ReactMarkdown>
+                    <ReactMarkdown disallowedElements={['img']}>{canon}</ReactMarkdown>
                 </div>
             </div>
 
@@ -74,7 +58,7 @@ export function WhatIfStreamRenderer({ content }: WhatIfStreamRendererProps) {
                 </div>
                 
                 <div className="prose prose-sm sm:prose-base prose-invert max-w-none prose-p:leading-relaxed prose-p:text-amber-50/90 font-serif relative z-10 flex-1">
-                    <ReactMarkdown>{alternate}</ReactMarkdown>
+                    <ReactMarkdown disallowedElements={['img']}>{alternate}</ReactMarkdown>
                 </div>
             </div>
         </div>

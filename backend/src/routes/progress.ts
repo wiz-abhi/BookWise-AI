@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
-import { optionalAuth, authenticateToken } from '../middleware/auth';
+import { query } from '../db';
+import { authenticateToken } from '../middleware/auth';
 import { updateProgress, getProgress, getAllProgress } from '../services/progress.service';
 
 const router = Router();
@@ -7,7 +8,7 @@ const router = Router();
 // Helper function to validate UUID format
 function isValidUUID(str: string): boolean {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    return uuidRegex.test(str);
+    return typeof str === 'string' && uuidRegex.test(str);
 }
 
 /**
@@ -27,12 +28,22 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Invalid bookId format' });
         }
 
-        await updateProgress(userId, bookId, page, totalPages);
+        const validPage = (n: number) => Number.isInteger(n) && n >= 1 && n <= 2147483647;
+        if (!validPage(page) || (totalPages != null && (!validPage(totalPages) || page > totalPages))) {
+            return res.status(400).json({ error: 'Invalid page or totalPages' });
+        }
+        const book = await query('SELECT total_pages FROM books WHERE id = $1', [bookId]);
+        if (!book.rows.length) return res.status(404).json({ error: 'Book not found' });
+        const knownTotal = book.rows[0].total_pages;
+        if (knownTotal > 0 && page > knownTotal) {
+            return res.status(400).json({ error: 'Page exceeds book length' });
+        }
+        await updateProgress(userId, bookId, page, knownTotal > 0 ? knownTotal : totalPages);
 
         res.json({ message: 'Progress updated', page });
     } catch (error: any) {
         console.error('Update progress error:', error);
-        res.status(500).json({ error: 'Failed to update progress', message: error.message });
+        res.status(500).json({ error: 'Failed to update progress' });
     }
 });
 
@@ -51,10 +62,10 @@ router.get('/:bookId', authenticateToken, async (req: Request, res: Response) =>
 
         const progress = await getProgress(userId, bookId);
 
-        res.json({ progress: progress || { currentPage: 1, totalPages: null, lastReadAt: null } });
+        res.json({ progress });
     } catch (error: any) {
         console.error('Get progress error:', error);
-        res.status(500).json({ error: 'Failed to get progress', message: error.message });
+        res.status(500).json({ error: 'Failed to get progress' });
     }
 });
 
@@ -69,7 +80,7 @@ router.get('/', authenticateToken, async (req: Request, res: Response) => {
         res.json({ progress });
     } catch (error: any) {
         console.error('Get all progress error:', error);
-        res.status(500).json({ error: 'Failed to get progress', message: error.message });
+        res.status(500).json({ error: 'Failed to get progress' });
     }
 });
 

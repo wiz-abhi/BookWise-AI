@@ -3,31 +3,38 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useChatStore, Character } from '@/lib/store';
-import { modeAPI } from '@/app/lib/api';
-import { useAuth } from '@/app/components/AuthProvider';
+import { CastRequired } from '../cast';
+import { useModeThread } from '../useModeThread';
 import { ChatInput } from '@/components/chat/ChatInput';
 import { MessageList } from '@/components/chat/MessageList';
-import { Loader2, Settings, ArrowLeft } from 'lucide-react';
+import { Settings, ArrowLeft } from 'lucide-react';
 import { ModeConfigModal } from '@/components/chat/ModeConfigModal';
 
 export default function CharacterVoiceModePage() {
+    return <CastRequired>{characters => <ChooseVoice characters={characters} />}</CastRequired>;
+}
+
+function ChooseVoice({ characters }: { characters: Character[] }) {
+    const [selected, setSelected] = useState(characters[0]);
+    return (
+        <VoiceSession key={selected.id} characters={characters}
+            selectedCharacter={selected} setSelectedCharacter={setSelected} />
+    );
+}
+
+function VoiceSession({ characters, selectedCharacter, setSelectedCharacter }: {
+    characters: Character[];
+    selectedCharacter: Character;
+    setSelectedCharacter: (character: Character) => void;
+}) {
     const params = useParams();
     const router = useRouter();
-    const { selectedBook, messages, addMessage, updateLastMessage, setLastMessageCitations, clearMessages, isLoading, setIsLoading, selectedCharacter, setSelectedCharacter } = useChatStore();
-    const { isAuthenticated, loading: authLoading } = useAuth();
-
-    const [characters, setCharacters] = useState<Character[]>([]);
-    const [loadingChars, setLoadingChars] = useState(true);
+    const selectedBook = useChatStore(state => state.selectedBook);
     const [isConfigOpen, setIsConfigOpen] = useState(false);
-    const [conversationId] = useState(`cv-${Date.now()}-${Math.random().toString(36).substring(7)}`);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
 
     const bookId = params.id as string;
-
-    useEffect(() => {
-        if (!authLoading && !isAuthenticated) router.push('/login');
-    }, [authLoading, isAuthenticated, router]);
 
     useEffect(() => {
         const handleMouseMove = (e: MouseEvent) => {
@@ -41,61 +48,16 @@ export default function CharacterVoiceModePage() {
         return () => window.removeEventListener('mousemove', handleMouseMove);
     }, []);
 
-    useEffect(() => {
-        clearMessages();
-        if (!bookId) return;
-        setLoadingChars(true);
-        modeAPI.getCharacters(bookId).then((data) => {
-            setCharacters(data.characters || []);
-            if (data.characters?.length > 0 && !selectedCharacter) {
-                setSelectedCharacter(data.characters[0]);
-            }
-        }).catch(console.error).finally(() => setLoadingChars(false));
-    }, [bookId, clearMessages, setSelectedCharacter]);
+    const { messages, isLoading, handleSendMessage } = useModeThread({ bookId, characterId: selectedCharacter.id });
 
     useEffect(() => {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, [messages]);
 
-    const handleSendMessage = async (message: string) => {
-        if (!selectedCharacter) return;
-
-        addMessage({ role: 'user', content: message });
-        setIsLoading(true);
-        addMessage({ role: 'assistant', content: '', citations: [] });
-
-        try {
-            await modeAPI.characterVoice(
-                {
-                    bookId,
-                    characterId: selectedCharacter.id,
-                    query: message,
-                    conversationId: conversationId || undefined,
-                },
-                (chunk) => updateLastMessage(chunk),
-                (metadata) => { if (metadata.citations) setLastMessageCitations(metadata.citations); }
-            );
-        } catch (error) {
-            console.error('Character voice error:', error);
-            updateLastMessage("\n\nI seem to have lost my voice for a moment. Try again?");
-        } finally {
-            setIsLoading(false);
-        }
-    };
-
     const handleSelectCharacter = (char: Character) => {
         setSelectedCharacter(char);
         setIsConfigOpen(false);
-        clearMessages();
     };
-
-    if (authLoading || loadingChars) {
-        return (
-            <div className="min-h-screen bg-black flex items-center justify-center">
-                <Loader2 className="w-8 h-8 text-purple-500 animate-spin" />
-            </div>
-        );
-    }
 
     return (
         <div ref={containerRef} className="flex flex-col h-screen bg-black text-gray-100 overflow-hidden relative">
@@ -183,10 +145,10 @@ export default function CharacterVoiceModePage() {
                                     {selectedCharacter?.name?.charAt(0) || '?'}
                                 </div>
                                 <h2 className="text-xl font-bold text-white">
-                                    You're speaking with {selectedCharacter?.name || 'a character'}
+                                    You’re speaking with {selectedCharacter?.name || 'a character'}
                                 </h2>
                                 <p className="text-sm text-gray-500 leading-relaxed italic">
-                                    "{selectedCharacter?.description || 'A character from this book.'}"
+                                    “{selectedCharacter?.description || 'A character from this book.'}”
                                 </p>
                                 {selectedCharacter?.traits?.personality && (
                                     <div className="flex flex-wrap gap-2 justify-center mt-3">
@@ -199,7 +161,7 @@ export default function CharacterVoiceModePage() {
                                 )}
                             </div>
                             <p className="text-xs text-gray-600 max-w-xs text-center">
-                                Ask them anything — about their motivations, feelings, relationships, or decisions. They'll respond in character.
+                                Ask them anything — about their motivations, feelings, relationships, or decisions. They’ll respond in character.
                             </p>
                         </div>
                     ) : (

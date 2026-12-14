@@ -2,15 +2,15 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { useChatStore, Character, ExperienceMode } from '@/lib/store';
-import { modeAPI, progressAPI } from '@/app/lib/api';
-import { useAuth } from '@/app/components/AuthProvider';
-import { Coffee, Theater, Eye, Brain, Wand2, BookOpen, Loader2, Users, ArrowLeft, Sparkles } from 'lucide-react';
+import { useChatStore, ExperienceMode } from '@/lib/store';
+import { CastNotice, useCast } from './cast';
+import { progressAPI } from '@/app/lib/api';
+import { Coffee, Theater, Eye, Brain, Wand2, BookOpen, Users, ArrowLeft, Sparkles } from 'lucide-react';
 import { motion } from 'framer-motion';
 
 const MODE_CONFIG: Array<{
     id: ExperienceMode;
-    icon: any;
+    icon: typeof Coffee;
     title: string;
     tagline: string;
     description: string;
@@ -24,7 +24,7 @@ const MODE_CONFIG: Array<{
         icon: Coffee,
         title: 'Companion',
         tagline: 'Your reading buddy',
-        description: 'A friend who\'s reading alongside you — gossip about characters, speculate about what happens next, and get help understanding confusing parts. Never spoils beyond your current page.',
+        description: 'A friend who\'s reading alongside you — gossip about characters, speculate about what happens next, and get help understanding confusing parts. Search limited to your saved page.',
         color: 'text-amber-400',
         gradient: 'from-amber-500 to-orange-500',
         cardClass: 'mode-card-companion',
@@ -57,7 +57,7 @@ const MODE_CONFIG: Array<{
         icon: Brain,
         title: 'Motive Decoder',
         tagline: 'Why they did it',
-        description: 'Deep character psychology analysis. Every claim backed by textual evidence — no generic assessments, just the evidence trail from the book.',
+        description: 'Deep character psychology analysis. Explore possible motives and compare them with retrieved passages.',
         color: 'text-rose-400',
         gradient: 'from-rose-500 to-red-500',
         cardClass: 'mode-card-motive',
@@ -79,11 +79,9 @@ const MODE_CONFIG: Array<{
 export default function ModeHubPage() {
     const params = useParams();
     const router = useRouter();
-    const { selectedBook, setSelectedBook, setActiveMode, readingProgress, setReadingProgress } = useChatStore();
-    const { isAuthenticated, loading: authLoading } = useAuth();
+    const { selectedBook, setActiveMode } = useChatStore();
 
-    const [characters, setCharacters] = useState<Character[]>([]);
-    const [loadingChars, setLoadingChars] = useState(true);
+    const [readingProgress, setReadingProgress] = useState<{ currentPage: number; totalPages: number | null } | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
 
     const bookId = params.id as string;
@@ -101,47 +99,16 @@ export default function ModeHubPage() {
         return () => window.removeEventListener('mousemove', handleMouseMove);
     }, []);
 
-    // Auth redirect
+    const cast = useCast(bookId);
+    const { characters } = cast;
+
     useEffect(() => {
-        if (!authLoading && !isAuthenticated) {
-            router.push('/login');
-        }
-    }, [authLoading, isAuthenticated, router]);
-
-    // Load characters and progress
-    useEffect(() => {
-        if (!bookId) return;
-
-        const loadData = async () => {
-            setLoadingChars(true);
-            try {
-                const [charData, progressData] = await Promise.all([
-                    modeAPI.getCharacters(bookId),
-                    progressAPI.get(bookId).catch(() => ({ progress: null })),
-                ]);
-                setCharacters(charData.characters || []);
-                if (progressData.progress) {
-                    setReadingProgress({
-                        currentPage: progressData.progress.currentPage,
-                        totalPages: progressData.progress.totalPages,
-                    });
-                }
-            } catch (error) {
-                console.error('Failed to load mode hub data:', error);
-            } finally {
-                setLoadingChars(false);
-            }
-        };
-        loadData();
-    }, [bookId, setReadingProgress]);
-
-    if (authLoading) {
-        return (
-            <div className="min-h-screen bg-black flex items-center justify-center">
-                <Loader2 className="w-8 h-8 text-indigo-500 animate-spin" />
-            </div>
-        );
-    }
+        let active = true;
+        progressAPI.get(bookId)
+            .then(data => { if (active) setReadingProgress(data.progress); })
+            .catch(() => { if (active) setReadingProgress(null); });
+        return () => { active = false; };
+    }, [bookId]);
 
     const handleSelectMode = (mode: ExperienceMode) => {
         setActiveMode(mode);
@@ -194,10 +161,12 @@ export default function ModeHubPage() {
                     </div>
 
                     {/* Characters preview */}
-                    {!loadingChars && characters.length > 0 && (
-                        <div className="flex items-center gap-3 animate-fade-in">
-                            <Users className="w-4 h-4 text-gray-500" />
-                            <span className="text-sm text-gray-500">Characters detected:</span>
+                    <CastNotice cast={cast} />
+                    {characters.length > 0 && (
+                        <details className="animate-fade-in">
+                            <summary className="text-sm text-gray-400 cursor-pointer mb-2">
+                                <Users className="inline w-4 h-4 mr-2" /> Full-book cast (may spoil later chapters)
+                            </summary>
                             <div className="flex gap-2 flex-wrap">
                                 {characters.slice(0, 6).map((char) => (
                                     <span
@@ -213,7 +182,7 @@ export default function ModeHubPage() {
                                     </span>
                                 )}
                             </div>
-                        </div>
+                        </details>
                     )}
                 </div>
 
@@ -221,7 +190,7 @@ export default function ModeHubPage() {
                 <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
                     {MODE_CONFIG.map((mode, idx) => {
                         const Icon = mode.icon;
-                        const disabled = mode.needsCharacter && characters.length === 0 && !loadingChars;
+                        const disabled = mode.needsCharacter && characters.length < (mode.id === 'multi_pov' ? 2 : 1);
 
                         return (
                             <motion.div
@@ -229,6 +198,15 @@ export default function ModeHubPage() {
                                 initial={{ opacity: 0, y: 20 }}
                                 animate={{ opacity: 1, y: 0 }}
                                 transition={{ delay: idx * 0.1 }}
+                                role="button"
+                                aria-disabled={disabled}
+                                tabIndex={disabled ? -1 : 0}
+                                onKeyDown={(e) => {
+                                    if (!disabled && (e.key === 'Enter' || e.key === ' ')) {
+                                        e.preventDefault();
+                                        handleSelectMode(mode.id);
+                                    }
+                                }}
                                 onClick={() => !disabled && handleSelectMode(mode.id)}
                                 className={`card-3d p-8 rounded-3xl cursor-pointer group ${mode.cardClass} ${
                                     disabled ? 'opacity-40 cursor-not-allowed' : ''
@@ -250,7 +228,7 @@ export default function ModeHubPage() {
                                 {disabled && (
                                     <p className="text-xs text-yellow-500/70 flex items-center gap-1.5">
                                         <Sparkles className="w-3 h-3" />
-                                        Characters still extracting...
+                                        {mode.id === 'multi_pov' ? 'Needs at least two characters' : 'Needs a character'}
                                     </p>
                                 )}
                             </motion.div>

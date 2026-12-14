@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { ragQuery, ragQueryWithContext } from '../services/rag.service';
 import { query } from '../db';
-import { optionalAuth } from '../middleware/auth';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
 
@@ -15,17 +15,23 @@ function isValidUUID(str: string): boolean {
  * POST /api/query
  * Perform a RAG query
  */
-router.post('/', optionalAuth, async (req: Request, res: Response) => {
+router.post('/', authenticateToken, async (req: Request, res: Response) => {
     try {
-        // Get user ID from JWT token if available, otherwise use body
-        const userId = req.user?.userId || req.body.userId;
+        const userId = req.user!.userId;
         const { query: userQuery, bookId, k, persona } = req.body;
 
-        if (!userQuery) {
+        if (typeof userQuery !== 'string' || !userQuery.trim() || userQuery.length > 12_000) {
             return res.status(400).json({ error: 'Query is required' });
         }
 
-        // Get user memory/preferences if userId provided (only if valid UUID)
+        if (bookId !== undefined && (typeof bookId !== 'string' || !isValidUUID(bookId))) {
+            return res.status(400).json({ error: 'Invalid book ID.' });
+        }
+        if (k !== undefined && (!Number.isInteger(k) || k < 1 || k > 20)) {
+            return res.status(400).json({ error: 'k must be between 1 and 20.' });
+        }
+
+        // Get signed-in user memory/preferences
         let userMemory: string | undefined;
         if (userId && isValidUUID(userId)) {
             try {
@@ -75,21 +81,27 @@ router.post('/', optionalAuth, async (req: Request, res: Response) => {
  * POST /api/chat/:convId/message
  * Send a message in a conversation
  */
-router.post('/:convId/message', optionalAuth, async (req: Request, res: Response) => {
+router.post('/:convId/message', authenticateToken, async (req: Request, res: Response) => {
     try {
         const { convId } = req.params;
-        // Get user ID from JWT token if available, otherwise use body
-        const userId = req.user?.userId || req.body.userId;
+        const userId = req.user!.userId;
         const { message, bookId, persona } = req.body;
 
-        if (!message) {
+        if (typeof message !== 'string' || !message.trim() || message.length > 12_000) {
             return res.status(400).json({ error: 'Message is required' });
         }
 
-        // Get conversation history
+        if (!convId || convId.length > 128
+            || (bookId !== undefined && (typeof bookId !== 'string' || !isValidUUID(bookId)))) {
+            return res.status(400).json({ error: 'Invalid conversation or book ID.' });
+        }
+
+        // Do not share histories between legacy chat and the reading modes.
         const convResult = await query(
-            `SELECT messages FROM conversations WHERE id = $1`,
-            [convId]
+            `SELECT messages FROM conversations
+             WHERE id = $1 AND user_id = $2 AND mode = 'legacy_chat'
+               AND book_id IS NOT DISTINCT FROM $3::uuid`,
+            [convId, userId, bookId ?? null]
         );
 
         let messages: Array<{ role: string; content: string }> = [];
@@ -97,9 +109,6 @@ router.post('/:convId/message', optionalAuth, async (req: Request, res: Response
         if (convResult.rows.length > 0) {
             messages = convResult.rows[0].messages || [];
         }
-
-        // Add user message to history
-        messages.push({ role: 'user', content: message });
 
         // Get user memory (only if valid UUID)
         let userMemory: string | undefined;
@@ -128,23 +137,24 @@ router.post('/:convId/message', optionalAuth, async (req: Request, res: Response
             userMemory,
         });
 
-        // Add assistant response to history
-        messages.push({ role: 'assistant', content: response.answerText });
-
-        // Update conversation in database
-        if (convResult.rows.length > 0) {
-            await query(
-                `UPDATE conversations SET messages = $1, updated_at = NOW() WHERE id = $2`,
-                [JSON.stringify(messages), convId]
-            );
-        } else {
-            // Create new conversation (only set user_id if it's a valid UUID)
-            const validUserId = userId && isValidUUID(userId) ? userId : null;
-            await query(
-                `INSERT INTO conversations (id, user_id, messages, created_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), NOW())`,
-                [convId, validUserId, JSON.stringify(messages)]
-            );
+        const turns = JSON.stringify([
+            { role: 'user', content: message },
+            { role: 'assistant', content: response.answerText },
+        ]);
+        const saved = await query(
+            `INSERT INTO conversations (id, user_id, book_id, mode, messages, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'legacy_chat', $4::jsonb, NOW(), NOW())
+             ON CONFLICT (id) DO UPDATE
+                 SET messages = COALESCE(conversations.messages, '[]'::jsonb) || EXCLUDED.messages,
+                     updated_at = NOW()
+             WHERE conversations.user_id = EXCLUDED.user_id
+               AND conversations.mode = 'legacy_chat'
+               AND conversations.book_id IS NOT DISTINCT FROM EXCLUDED.book_id
+             RETURNING id`,
+            [convId, userId, bookId ?? null, turns]
+        );
+        if (!saved.rows.length) {
+            return res.status(409).json({ error: 'Start a new conversation to continue.' });
         }
 
         res.json({
@@ -169,15 +179,15 @@ router.post('/:convId/message', optionalAuth, async (req: Request, res: Response
  * GET /api/chat/:convId
  * Get conversation history
  */
-router.get('/:convId', async (req: Request, res: Response) => {
+router.get('/:convId', authenticateToken, async (req: Request, res: Response) => {
     try {
         const { convId } = req.params;
 
         const result = await query(
             `SELECT id, user_id, title, messages, created_at, updated_at
        FROM conversations
-       WHERE id = $1`,
-            [convId]
+       WHERE id = $1 AND user_id = $2 AND mode = 'legacy_chat'`,
+            [convId, req.user!.userId]
         );
 
         if (result.rows.length === 0) {

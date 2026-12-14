@@ -1,4 +1,4 @@
-import './env'; // M ust be first
+import './env'; // Must be first
 import express, { Express, Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -42,7 +42,21 @@ function checkReadiness(): Promise<void> {
         const check = {
             text: `SELECT to_regclass('public.ingestion_jobs') IS NOT NULL
                        AND to_regclass('public.reading_progress') IS NOT NULL
-                       AND to_regclass('public.characters') IS NOT NULL AS schema_ready`,
+                       AND to_regclass('public.characters') IS NOT NULL
+                       AND to_regclass('public.ingestion_chunk_checkpoints') IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = 'books'
+                              AND column_name = 'embedding_model'
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = 'chunks'
+                              AND column_name = 'embedding_local'
+                       )
+                       AND (SELECT count(*) FROM information_schema.columns
+                             WHERE table_schema = 'public' AND table_name = 'ingestion_jobs'
+                               AND column_name IN ('run_id', 'attempt', 'checkpoint_key', 'retryable')) = 4 AS schema_ready`,
             query_timeout: 2_500,
         };
         const result = await pool.query<{ schema_ready: boolean }>(check);

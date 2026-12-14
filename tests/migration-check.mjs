@@ -22,10 +22,10 @@ const fresh = async () => db.exec('DROP SCHEMA public CASCADE; CREATE SCHEMA pub
 const keys = async () => sql("SELECT * FROM bookwise_migrations ORDER BY version");
 const cases = [];
 function test(name, run) { cases.push([name,run]); }
-test('cold install creates all eight tables, vector and 4 ledger entries', async () => {
-    assert.equal((await migrate(client)).length, 4);
-    assert.equal((await keys()).length, 4);
-    assert.equal((await sql("SELECT * FROM pg_tables WHERE schemaname='public'")).length, 9);
+test('cold install creates all ten tables, vector and 5 ledger entries', async () => {
+    assert.equal((await migrate(client)).length, 5);
+    assert.equal((await keys()).length, 5);
+    assert.equal((await sql("SELECT * FROM pg_tables WHERE schemaname='public'")).length, 10);
     assert.equal((await sql("SELECT * FROM pg_extension WHERE extname='vector'")).length, 1);
 });
 test('repeated runs do not mutate rows or ledger', async () => {
@@ -45,7 +45,7 @@ test('legacy UUID upgrades preserve IDs and messages; old defaults and new custo
     await db.exec(old);
     await db.exec(`INSERT INTO conversations (messages) VALUES ('[{"message":"keep me"}]')`);
     const before = await sql('SELECT * FROM conversations');
-    assert.equal((await migrate(client)).length,4);
+    assert.equal((await migrate(client)).length,5);
     const after = await sql('SELECT id,user_id,title,messages,created_at,updated_at FROM conversations');
     assert.deepEqual(after,before);
     await db.exec("INSERT INTO conversations (id) VALUES ('custom-A'); INSERT INTO conversations DEFAULT VALUES;");
@@ -63,7 +63,7 @@ test('existing string schema and feature records preserved on adoption', async (
     const tableSql = 'SELECT * FROM conversations JOIN characters ON conversations.character_id=characters.id JOIN reading_progress ON conversations.user_id=reading_progress.user_id';
     const before = await sql(tableSql);
     assert.equal(before.length,1);
-    assert.equal((await migrate(client)).length,4);
+    assert.equal((await migrate(client)).length,5);
     assert.deepEqual(await sql(tableSql),before);
     assert.deepEqual(await migrate(client),[]);
 });
@@ -121,6 +121,38 @@ test('foreign key dependencies block type conversion without removing references
     await assert.rejects(migrate(client), /foreign key|cannot be implemented/);
     assert.equal((await sql("SELECT * FROM external_ref JOIN conversations USING(id)")).length,1);
     await assert.rejects(keys(),/does not exist/);
+});
+test('an applied 003 ledger upgrades without re-embedding or losing history', async () => {
+    // Recreate the exact previous-release database, including immutable checksums.
+    await fresh();
+    await migrate(client);
+    const previous = (await keys()).filter(row => row.version < 4);
+    assert.deepEqual(previous.map(row => row.version), [0, 1, 2, 3]);
+    await fresh();
+    await db.exec(`CREATE TABLE bookwise_migrations (
+        version integer PRIMARY KEY, filename text NOT NULL, checksum text NOT NULL,
+        applied_at timestamptz NOT NULL DEFAULT now())`);
+    for (const row of previous) {
+        const file = path.join(dbDir, row.version === 0 ? '' : 'migrations', row.filename);
+        await db.exec(readFileSync(file, 'utf8'));
+        await db.query('INSERT INTO bookwise_migrations(version,filename,checksum) VALUES ($1,$2,$3)',
+            [row.version, row.filename, row.checksum]);
+    }
+    await db.exec(`INSERT INTO books(title,file_uri,file_type) VALUES ('Legacy','fixture','txt');
+        INSERT INTO chunks(book_id,chunk_index,text,embedding)
+        SELECT id,0,'old passage',array_fill(0.5::real,ARRAY[768])::vector FROM books;`);
+    const before = await sql('SELECT id, book_id, text, embedding::text AS vector FROM chunks');
+    assert.equal((await migrate(client)).length, 1);
+    assert.deepEqual(await sql('SELECT id, book_id, text, embedding::text AS vector FROM chunks'), before);
+    assert.deepEqual(await sql('SELECT embedding_model FROM books'), [{ embedding_model: 'gemini-embedding-001' }]);
+    assert.deepEqual(await sql('SELECT embedding_local FROM chunks'), [{ embedding_local: null }]);
+    assert.deepEqual(await migrate(client), []);
+});
+test('a missing checkpoint table with a complete ledger is not silently accepted', async () => {
+    await fresh();
+    await migrate(client);
+    await db.exec('DROP TABLE ingestion_chunk_checkpoints');
+    await assert.rejects(migrate(client), /ingestion_chunk_checkpoints/);
 });
 test('missing feature table after completed migration raises drift error', async () => {
     await fresh();

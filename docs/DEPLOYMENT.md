@@ -22,6 +22,8 @@ The build and server do **not** apply schema changes. Run migrations separately 
 - Version 002 adds characters, reading progress, mode and conversation links. Existing compatible tables are adopted; no records are replaced.
 - Version 003 labels old bookless, characterless generic conversations with a null or default companion mode as `legacy_chat` and adds an index for the latest ingestion job per book. It leaves book-linked and character-linked conversations unchanged.
 
+- Version 004 adds model-specific local vectors and resumable ingestion checkpoints. Existing Gemini vectors are preserved. See [local embeddings](LOCAL_EMBEDDINGS.md) before opting in.
+
 The runner checks the expected schema, takes a transaction-scoped advisory lock, and records each applied file and SHA-256 checksum in `public.bookwise_migrations`. One transaction covers all pending SQL, ledger updates and final validation. Never edit or renumber applied migrations: add the next sequential `NNN_description.sql` in `backend/src/db/migrations`. Keep SQL transactional and omit transaction control statements.
 
 ## Verification and recovery

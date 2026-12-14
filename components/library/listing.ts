@@ -4,6 +4,7 @@ import type { Book } from '@/lib/store';
 export type LibraryBook = Book & {
     fileType?: string;
     isOwner: boolean;
+    ingestionJobId?: string;
     characterCount?: number;
     ingestionStatus?: 'pending' | 'processing' | 'completed' | 'failed';
 };
@@ -20,4 +21,9 @@ export function canRead(book: LibraryBook) {
 
 export function bookStatus(book: LibraryBook) {
     return book.ingestionStatus === 'failed' ? 'Processing failed' : 'Processing…';
+}
+
+export function indexingLink(book: LibraryBook) {
+    return book.isOwner && !canRead(book) && book.ingestionJobId
+        ? '/upload?job=' + encodeURIComponent(book.ingestionJobId) : undefined;
 }

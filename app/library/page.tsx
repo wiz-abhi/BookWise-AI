@@ -3,7 +3,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/app/components/AuthProvider';
-import { getLibrary, canRead, bookStatus, type LibraryBook } from '@/components/library/listing';
+import Link from 'next/link';
+import { getLibrary, canRead, bookStatus, indexingLink, type LibraryBook } from '@/components/library/listing';
 import { useChatStore } from '@/lib/store';
 import { userAPI } from '@/lib/api';
 import { progressAPI } from '@/app/lib/api';
@@ -369,7 +370,18 @@ function LibraryContent() {
                                         <p className="text-xs text-gray-500 truncate">
                                             {book.author || 'Unknown'}
                                         </p>
-                                        {!canRead(book) ? <p className="text-xs text-amber-300">{bookStatus(book)}</p> : book.characterCount ? (
+                                        {!canRead(book) ? (
+                                            <div className="text-xs text-amber-300">
+                                                <p>{bookStatus(book)}</p>
+                                                {indexingLink(book) && (
+                                                    <Link href={indexingLink(book)!} onClick={(e) => e.stopPropagation()}
+                                                        aria-label={`Check indexing for ${book.title}`}
+                                                        className="inline-block py-2 text-indigo-300 underline underline-offset-4">
+                                                        Check indexing
+                                                    </Link>
+                                                )}
+                                            </div>
+                                        ) : book.characterCount ? (
                                             <p className="text-[10px] text-gray-600 flex items-center gap-1 mt-1">
                                                 <Users className="w-3 h-3" /> {book.characterCount} characters
                                             </p>

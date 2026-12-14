@@ -9,7 +9,7 @@ export interface TextChunk {
 /**
  * Chunk text into overlapping windows
  * @param text - Text to chunk
- * @param windowSize - Number of tokens per chunk (default: 400)
+ * @param windowSize - Number of whitespace-delimited words per chunk (default: 400)
  * @param overlapPercent - Overlap percentage (default: 20)
  */
 export function chunkText(
@@ -82,4 +82,47 @@ export function chunkDocument(
     });
 
     return allChunks;
+}
+
+/**
+ * E5's 512-token limit includes "passage: " and special tokens. A word count
+ * alone is unsafe for Hindi, mixed scripts and text without spaces. Refine
+ * each existing page-local window until its *actual* tokenized input fits.
+ * Keep the original text, rather than decoding an array of subword tokens.
+ */
+export async function chunkForEmbedding(
+    pages: Array<{ pageNumber: number; text: string; chapter?: string }>,
+    countPassageTokens: (text: string) => Promise<number>
+): Promise<TextChunk[]> {
+    const output: TextChunk[] = [];
+    async function split(chunk: TextChunk, text: string): Promise<void> {
+        // Do not hand an entire whitespace-free chapter to the tokenizer.
+        if (text.length <= 8_192 && await countPassageTokens(text) <= 512) {
+            output.push({ ...chunk, text, chunkIndex: output.length });
+            if (output.length % 32 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+            return;
+        }
+
+        let midpoint = Math.floor(text.length / 2);
+        const quarter = Math.floor(text.length / 4);
+        const left = text.lastIndexOf(' ', midpoint);
+        const right = text.indexOf(' ', midpoint);
+        const best = left >= 0 && (right < 0 || midpoint - left <= right - midpoint) ? left : right;
+        if (best > quarter && best < text.length - quarter) {
+            // Overlap up to 10% on either side, only at whole-word boundaries.
+            const margin = Math.floor(text.length / 10);
+            const start = text.indexOf(' ', best - margin);
+            const end = text.lastIndexOf(' ', best + margin);
+            await split(chunk, text.slice(0, end));
+            await split(chunk, text.slice(start + 1));
+        } else {
+            // No useful word boundary: split Unicode code points, not surrogate pairs.
+            if (/[\uDC00-\uDFFF]/.test(text[midpoint])) midpoint++;
+            if (midpoint <= 0 || midpoint >= text.length) throw new Error('Unable to split an oversized token');
+            await split(chunk, text.slice(0, midpoint));
+            await split(chunk, text.slice(midpoint));
+        }
+    }
+    for (const chunk of chunkDocument(pages)) await split(chunk, chunk.text);
+    return output;
 }

@@ -1,135 +1,89 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadFile } from '../services/storage.service';
-import { query } from '../db';
-import { createIngestionJob } from '../services/ingestion.service';
-import { optionalAuth, authenticateToken } from '../middleware/auth';
+import { randomUUID } from 'crypto';
+import { deleteFile, uploadFile } from '../services/storage.service';
+import { query, transaction } from '../db';
+import { assertIngestionReady, enqueueIngestion, QUEUE_UNAVAILABLE } from '../services/ingestion.service';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
-
-// Helper function to validate UUID format
-function isValidUUID(str: string): boolean {
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    return uuidRegex.test(str);
-}
-
-// Configure multer for file upload (memory storage)
 const upload = multer({
     storage: multer.memoryStorage(),
-    limits: {
-        fileSize: 100 * 1024 * 1024, // 100MB max file size
-    },
-    fileFilter: (req, file, cb) => {
-        const allowedTypes = ['application/pdf', 'application/epub+zip', 'text/plain'];
-        const allowedExtensions = ['.pdf', '.epub', '.txt'];
+    limits: { fileSize: 100 * 1024 * 1024 },
+}).single('file');
 
-        const ext = file.originalname.toLowerCase().substring(file.originalname.lastIndexOf('.'));
+router.post('/', authenticateToken, (req, res, next) => {
+    upload(req, res, error => {
+        if (!error) return next();
+        const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+        const message = tooLarge ? 'Files must be 100 MB or smaller.' : 'Invalid upload.';
+        res.status(tooLarge ? 413 : 400).json({ error: message, message });
+    });
+}, async (req: Request, res: Response) => {
+    if (!req.file?.size) {
+        return res.status(400).json({ error: 'Empty file', message: 'Select a non-empty book.' });
+    }
+    const { originalname, buffer, size } = req.file;
+    const fileType = originalname.match(/\.(pdf|epub|txt)$/i)?.[1].toLowerCase();
+    if (!fileType) {
+        return res.status(400).json({ error: 'Unsupported file', message: 'Select a PDF, EPUB or TXT file.' });
+    }
 
-        if (allowedTypes.includes(file.mimetype) || allowedExtensions.includes(ext)) {
-            cb(null, true);
-        } else {
-            cb(new Error('Invalid file type. Only PDF, EPUB, and TXT files are allowed.'));
-        }
-    },
-});
-
-/**
- * POST /api/upload
- * Upload a book file
- */
-router.post('/', optionalAuth, upload.single('file'), async (req: Request, res: Response) => {
     try {
-        console.log('--- Upload Debug ---');
-        console.log('Auth Header:', req.headers['authorization'] ? 'Present' : 'Missing');
-        console.log('req.user:', req.user);
-        console.log('req.body.userId:', req.body.userId);
+        await assertIngestionReady();
+    } catch {
+        return res.status(503).json({ error: QUEUE_UNAVAILABLE, message: QUEUE_UNAVAILABLE });
+    }
 
-        if (!req.file) {
-            return res.status(400).json({ error: 'No file uploaded' });
-        }
-
-        // Determine effective User ID
-        // 1. Authenticated user (req.user.userId) - TRUSTED
-        // 2. Body userId (req.body.userId) - UNTRUSTED (validate UUID)
-        let effectiveUserId = null;
-        if (req.user?.userId) {
-            effectiveUserId = req.user.userId;
-        } else if (req.body.userId && isValidUUID(req.body.userId)) {
-            effectiveUserId = req.body.userId;
-        }
-
-        // Note: We allow upload even if effectiveUserId is null (anonymous upload)
-
-        const { originalname, buffer, size, mimetype } = req.file;
-
-        // Determine file type
-        const ext = originalname.toLowerCase().substring(originalname.lastIndexOf('.') + 1);
-        const fileType = ext === 'epub' ? 'epub' : ext === 'txt' ? 'txt' : 'pdf';
-
-        // Upload file to storage (use effectiveUserId or 'anonymous')
-        const fileUri = await uploadFile(buffer, originalname, effectiveUserId || 'anonymous');
-
-        // Extract metadata from request
+    const userId = req.user!.userId;
+    const bookId = randomUUID();
+    const jobId = randomUUID();
+    let fileUri: string | undefined;
+    let recorded = false;
+    try {
         const title = req.body.title || originalname.replace(/\.[^/.]+$/, '');
-
-        // Author logic: NULL if not explicitly provided (as requested by user)
         const author = req.body.author || null;
-
         const language = req.body.language || 'en';
-
-        // Insert book record into database
-        const bookResult = await query(
-            `INSERT INTO books (title, author, language, file_uri, file_type, file_size, uploaded_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, title, author, created_at`,
-            [title, author, language, fileUri, fileType, size, effectiveUserId]
-        );
-
-        const book = bookResult.rows[0];
-
-        // Create ingestion job
-        const jobId = await createIngestionJob(book.id, fileUri, fileType);
-
+        fileUri = await uploadFile(buffer, originalname, userId);
+        let createdAt: Date | undefined;
+        await transaction(async client => {
+            const book = await client.query(
+                `INSERT INTO books (id, title, author, language, file_uri, file_type, file_size, uploaded_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at`,
+                [bookId, title, author, language, fileUri, fileType, size, userId]
+            );
+            createdAt = book.rows[0].created_at;
+            await client.query(
+                `INSERT INTO ingestion_jobs (id, book_id, status, progress) VALUES ($1, $2, 'pending', 0)`,
+                [jobId, bookId]
+            );
+        });
+        recorded = true;
+        await enqueueIngestion({ jobId, bookId, fileUri, fileType });
         res.status(201).json({
             message: 'File uploaded successfully',
-            book: {
-                id: book.id,
-                title: book.title,
-                author: book.author,
-                createdAt: book.created_at,
-            },
+            book: { id: bookId, title, author, createdAt },
             ingestionJobId: jobId,
         });
-    } catch (error: any) {
-        console.error('Upload error:', error);
-        res.status(500).json({
-            error: 'Failed to upload file',
-            message: error.message,
-        });
+    } catch {
+        if (fileUri && !recorded) {
+            await deleteFile(fileUri).catch(() => console.warn('Upload cleanup failed for book', bookId));
+        }
+        const message = recorded ? QUEUE_UNAVAILABLE : 'Failed to save the uploaded book.';
+        res.status(recorded ? 503 : 500).json({ error: message, message });
     }
 });
 
-/**
- * GET /api/ingest/status/:jobId
- * Get ingestion job status
- */
-router.get('/status/:jobId', async (req: Request, res: Response) => {
+router.get('/status/:jobId', authenticateToken, async (req: Request, res: Response) => {
     try {
-        const { jobId } = req.params;
-
         const result = await query(
-            `SELECT id, book_id, status, progress, total_chunks, error_message, created_at, updated_at
-       FROM ingestion_jobs
-       WHERE id = $1`,
-            [jobId]
+            `SELECT j.id, j.book_id, j.status, j.progress, j.total_chunks, j.error_message, j.created_at, j.updated_at
+             FROM ingestion_jobs j JOIN books b ON b.id = j.book_id
+             WHERE j.id = $1 AND b.uploaded_by = $2`,
+            [req.params.jobId, req.user!.userId]
         );
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'Ingestion job not found' });
-        }
-
         const job = result.rows[0];
-
+        if (!job) return res.status(404).json({ error: 'Ingestion job not found' });
         res.json({
             jobId: job.id,
             bookId: job.book_id,
@@ -140,12 +94,8 @@ router.get('/status/:jobId', async (req: Request, res: Response) => {
             createdAt: job.created_at,
             updatedAt: job.updated_at,
         });
-    } catch (error: any) {
-        console.error('Status check error:', error);
-        res.status(500).json({
-            error: 'Failed to check ingestion status',
-            message: error.message,
-        });
+    } catch {
+        res.status(500).json({ error: 'Failed to get ingestion status' });
     }
 });
 

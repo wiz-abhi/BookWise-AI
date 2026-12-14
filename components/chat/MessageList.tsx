@@ -175,7 +175,7 @@ export function MessageList({ messages, mode, characterName, isLoading, onReacti
                             <div className="mt-3 pl-1 relative z-10 w-full">
                                 <div className="flex flex-wrap gap-2 items-center text-xs text-gray-400">
                                     <span className={`font-medium uppercase tracking-wider flex items-center gap-1.5 ${mode === 'character_voice' ? 'text-amber-200/50' : mode === 'companion' ? 'text-teal-400/70' : 'text-gray-500'}`}>
-                                        {mode === 'character_voice' ? '📖 From the book' : mode === 'companion' ? '👀 found in the book:' : <><Sparkles className="w-3 h-3" /> Sources:</>}
+                                        <Sparkles className="w-3 h-3" /> Retrieved passages:
                                     </span>
                                     {message.citations.map((c, idx) => (
                                         <div

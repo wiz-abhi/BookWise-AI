@@ -1,407 +1,213 @@
 import { Router, Request, Response } from 'express';
-import { authenticateToken, optionalAuth } from '../middleware/auth';
+import { authenticateToken } from '../middleware/auth';
 import { getBookCharacters, getCharacterById } from '../services/character.service';
 import { getProgress } from '../services/progress.service';
 import { getModePrompt, ExperienceMode } from '../services/prompts.service';
 import { searchAndRerank } from '../services/vectordb.service';
-import { generateStructuredResponse, generateStructuredResponseStream, Citation } from '../services/llm.service';
+import { generateStructuredResponseStream, Citation } from '../services/llm.service';
 import { query } from '../db';
 
 const router = Router();
 
-// Helper function to validate UUID format
-function isValidUUID(str: string): boolean {
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    return uuidRegex.test(str);
+function isValidUUID(value: unknown): value is string {
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
-/**
- * GET /api/mode/characters/:bookId
- * Get all extracted characters for a book
- */
-router.get('/characters/:bookId', async (req: Request, res: Response) => {
+async function getBook(bookId: string) {
+    const result = await query(
+        `SELECT title, author, total_pages,
+                (SELECT status FROM ingestion_jobs WHERE book_id = books.id
+                 ORDER BY created_at DESC, id DESC LIMIT 1) AS ingestion_status
+         FROM books WHERE id = $1`,
+        [bookId]
+    );
+    return result.rows[0];
+}
+
+router.get('/characters/:bookId', authenticateToken, async (req: Request, res: Response) => {
     try {
         const { bookId } = req.params;
-        if (!isValidUUID(bookId)) {
-            return res.status(400).json({ error: 'Invalid bookId' });
+        if (!isValidUUID(bookId)) return res.status(400).json({ error: 'Invalid bookId' });
+        const book = await getBook(bookId);
+        if (!book) return res.status(404).json({ error: 'Book not found' });
+        if (book.ingestion_status && book.ingestion_status !== 'completed') {
+            const status = book.ingestion_status === 'failed' ? 'unavailable' : 'pending';
+            return res.json({ characters: [], status });
         }
-
         const characters = await getBookCharacters(bookId);
-        res.json({ characters });
-    } catch (error: any) {
-        console.error('Get characters error:', error);
-        res.status(500).json({ error: 'Failed to get characters', message: error.message });
+        res.json({ characters, status: characters.length ? 'ready' : 'empty' });
+    } catch {
+        res.status(500).json({ error: 'Failed to get characters' });
     }
 });
 
-/**
- * Core mode query handler — shared logic across all modes
- */
-async function handleModeQuery(
-    mode: ExperienceMode,
-    bookId: string,
-    userQuery: string,
-    userId: string,
-    res: Response,
-    options: {
-        characterId?: string;
-        characterIds?: string[];
-        sceneDescription?: string;
-        action?: string;
-        scenario?: string;
-        conversationHistory?: Array<{ role: string; content: string }>;
-    } = {}
-) {
-    // 1. Fetch book info
-    const bookResult = await query('SELECT title, author, total_pages FROM books WHERE id = $1', [bookId]);
-    if (bookResult.rows.length === 0) {
-        throw new Error('Book not found');
-    }
-    const book = bookResult.rows[0];
-
-    // 2. Fetch character(s) if needed
-    let character = undefined;
-    let characters = undefined;
-
-    if (options.characterId) {
-        character = await getCharacterById(options.characterId) || undefined;
-    }
-
-    if (options.characterIds && options.characterIds.length > 0) {
-        const allChars = await getBookCharacters(bookId);
-        characters = allChars.filter(c => options.characterIds!.includes(c.id));
-    }
-
-    // 3. Fetch reading progress (for companion mode)
-    let currentPage: number | undefined;
-    let totalPages: number | undefined;
-
-    if (mode === 'companion') {
-        const progress = await getProgress(userId, bookId);
-        currentPage = progress?.currentPage;
-        totalPages = progress?.totalPages || book.total_pages || undefined;
-    }
-
-    // 4. Build mode-specific system prompt
-    const systemPrompt = getModePrompt(mode, {
-        bookTitle: book.title,
-        bookAuthor: book.author,
-        currentPage,
-        totalPages,
-        character,
-        characters,
-        sceneDescription: options.sceneDescription,
-        action: options.action,
-        scenario: options.scenario,
-    });
-
-    // 5. RAG search — filter by book, and optionally by page range for companion mode
-    const searchOptions: any = {
-        bookId,
-        limit: 8,
-        minSimilarity: 0.25,
-    };
-
-    // For companion mode, only retrieve chunks up to the reader's current page
-    if (mode === 'companion' && currentPage) {
-        searchOptions.maxPage = currentPage;
-    }
-
-    const searchResults = await searchAndRerank(userQuery, searchOptions);
-
-    // 6. Build context + citations
-    const citations: Citation[] = [];
-    const contextParts: string[] = [];
-
-    searchResults.forEach((result, index) => {
-        citations.push({
-            bookId: result.bookId,
-            bookTitle: result.bookTitle,
-            page: result.page,
-            chapter: result.chapter,
-            excerpt: result.text.substring(0, 250),
-        });
-
-        const citationNum = index + 1;
-        const pageInfo = result.page ? `Page ${result.page}` : 'Unknown Page';
-        const chapterInfo = result.chapter ? `, Chapter: ${result.chapter}` : '';
-        contextParts.push(
-            `[${citationNum}] From "${result.bookTitle}" (${pageInfo}${chapterInfo}):\n${result.text}\n`
-        );
-    });
-
-    const context = contextParts.join('\n---\n\n');
-
-    // 7. Add character context if available
-    let enrichedContext = context;
-    if (character) {
-        enrichedContext = `CHARACTER PROFILE:\nName: ${character.name}\nDescription: ${character.description}\nPersonality: ${character.traits.personality?.join(', ')}\nMotivations: ${character.traits.motivations?.join(', ')}\nRelationships: ${character.relationships?.map(r => `${r.name} (${r.type}): ${r.description}`).join('; ')}\n\n---\n\nBOOK EXCERPTS:\n${context}`;
-    }
-
-    // Send citations to the client immediately
-    res.write(`data: ${JSON.stringify({ type: 'metadata', citations })}\n\n`);
-
-    // 8. Add conversation history to prompt if available
-    let fullPrompt = systemPrompt;
-    if (options.conversationHistory && options.conversationHistory.length > 0) {
-        const recentHistory = options.conversationHistory.slice(-6);
-        const historyStr = recentHistory.map(m => `${m.role}: ${m.content}`).join('\n');
-        fullPrompt += `\n\nRecent conversation:\n${historyStr}`;
-    }
-
-    // 9. Generate LLM response stream
-    const response = await generateStructuredResponseStream(
-        userQuery,
-        enrichedContext,
-        citations,
-        (chunk) => {
-            res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
-        },
-        fullPrompt
-    );
-
-    return response;
+interface Turn {
+    role: 'user' | 'assistant';
+    content: string;
+    maxPage?: number;
 }
 
-/**
- * POST /api/mode/companion
- * Companion mode — reading buddy who's read up to your current page
- */
-router.post('/companion', authenticateToken, async (req: Request, res: Response) => {
-    try {
-        const userId = req.user!.userId;
-        const { bookId, query: userQuery, conversationId } = req.body;
+function recentHistory(messages: unknown, maxPage?: number): string {
+    if (!Array.isArray(messages)) return '';
+    // Legacy Companion turns have no page provenance. Never replay them or later
+    // turns after a reader rewinds, even when the same conversation ID is used.
+    return messages.filter(m =>
+        (m?.role === 'user' || m?.role === 'assistant') && typeof m.content === 'string' &&
+        (maxPage === undefined || (Number.isInteger(m.maxPage) && m.maxPage > 0 && m.maxPage <= maxPage))
+    ).slice(-6).map(m => `${m.role}: ${m.content}`).join('\n');
+}
 
-        if (!bookId || !userQuery) {
-            return res.status(400).json({ error: 'bookId and query are required' });
-        }
+function writeEvent(res: Response, event: object) {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+}
 
-        // Get conversation history if convId provided
-        let conversationHistory: any[] = [];
-        if (conversationId) {
-            const convResult = await query(
-                'SELECT messages FROM conversations WHERE id = $1',
-                [conversationId]
+function modeHandler(mode: ExperienceMode) {
+    return async (req: Request, res: Response) => {
+        try {
+            const userId = req.user!.userId;
+            const body = req.body ?? {};
+            const companion = mode === 'companion';
+            const singleCharacter = !companion && mode !== 'multi_pov';
+            const userQuery = mode === 'multi_pov' ? body.sceneDescription :
+                mode === 'what_if' ? body.scenario :
+                mode === 'motive_decoder' ? body.action || body.query || 'Why did this character do what they did?' :
+                body.query;
+            if (!isValidUUID(body.bookId) || typeof userQuery !== 'string' || !userQuery.trim()) {
+                return res.status(400).json({ error: 'A valid book and question are required' });
+            }
+            const bookId = body.bookId.toLowerCase();
+            if (singleCharacter && !isValidUUID(body.characterId)) {
+                return res.status(400).json({ error: 'A valid character is required' });
+            }
+            const characterId = singleCharacter ? body.characterId.toLowerCase() : null;
+            let characterIds: string[] | undefined;
+            if (mode === 'multi_pov') {
+                const ids = body.characterIds;
+                if (!Array.isArray(ids) || ids.length < 2 || ids.length > 4 || !ids.every(isValidUUID)) {
+                    return res.status(400).json({ error: 'Select 2–4 characters' });
+                }
+                characterIds = ids.map(id => id.toLowerCase());
+                if (new Set(characterIds).size !== ids.length) {
+                    return res.status(400).json({ error: 'Select distinct characters' });
+                }
+            }
+            const conversationId = companion || mode === 'character_voice' ? body.conversationId : null;
+            if (conversationId != null && (typeof conversationId !== 'string' || !conversationId.trim() || conversationId.length > 255)) {
+                return res.status(400).json({ error: 'Invalid conversationId' });
+            }
+            if (companion && body.maxPage !== undefined && (!Number.isSafeInteger(body.maxPage) || body.maxPage < 1)) {
+                return res.status(400).json({ error: 'Invalid page limit' });
+            }
+
+            const book = await getBook(bookId);
+            if (!book) return res.status(404).json({ error: 'Book not found' });
+            if (book.ingestion_status && book.ingestion_status !== 'completed') {
+                return res.status(409).json({ error: 'Book is not ready' });
+            }
+            const character = characterId ? await getCharacterById(characterId, bookId) : undefined;
+            const characters = characterIds
+                ? (await getBookCharacters(bookId)).filter(c => characterIds!.includes(c.id))
+                : undefined;
+            if ((characterId && !character) || (characterIds && characters?.length !== characterIds.length)) {
+                return res.status(400).json({ error: 'Character not found in this book' });
+            }
+
+            let currentPage: number | undefined;
+            let totalPages: number | undefined;
+            if (companion) {
+                const progress = await getProgress(userId, bookId);
+                totalPages = book.total_pages > 0 ? book.total_pages : progress.totalPages ?? undefined;
+                // Client may only narrow the server limit (e.g. another tab has advanced).
+                currentPage = Math.min(progress.currentPage, totalPages ?? Infinity, body.maxPage ?? Infinity);
+            }
+
+            const scope = [conversationId, userId, bookId, mode, characterId];
+            let history = '';
+            if (conversationId) {
+                // Reserve the ID before streaming so even concurrent first requests cannot
+                // attach to a different reader, book, mode, or character.
+                await query(
+                    `INSERT INTO conversations (id, user_id, book_id, mode, character_id, messages)
+                     VALUES ($1, $2, $3, $4, $5, '[]'::jsonb) ON CONFLICT (id) DO NOTHING`,
+                    scope
+                );
+                const saved = await query(
+                    `SELECT messages FROM conversations
+                     WHERE id = $1 AND user_id = $2 AND book_id = $3 AND mode = $4
+                     AND character_id IS NOT DISTINCT FROM $5::uuid`,
+                    scope
+                );
+                if (!saved.rows.length) return res.status(409).json({ error: 'Start a new conversation' });
+                history = recentHistory(saved.rows[0].messages, currentPage);
+            }
+
+            let prompt = getModePrompt(mode, {
+                bookTitle: book.title, bookAuthor: book.author, currentPage, totalPages,
+                character: character ?? undefined, characters,
+                sceneDescription: mode === 'multi_pov' ? userQuery : undefined,
+                action: mode === 'motive_decoder' ? userQuery : undefined,
+                scenario: mode === 'what_if' ? userQuery : undefined,
+            });
+            if (history) prompt += `\n\nRecent conversation:\n${history}`;
+
+            const matches = await searchAndRerank(userQuery, {
+                bookId, limit: 8, minSimilarity: 0.25, maxPage: currentPage,
+            });
+            const passages = matches.filter(r => r.bookId === bookId &&
+                (currentPage === undefined || (r.page !== null && Number.isInteger(r.page) && r.page >= 1 && r.page <= currentPage))
             );
-            if (convResult.rows.length > 0) {
-                conversationHistory = convResult.rows[0].messages || [];
-            }
-        }
+            const citations: Citation[] = passages.map(r => ({
+                bookId: r.bookId, bookTitle: r.bookTitle, page: r.page,
+                chapter: r.chapter, excerpt: r.text.substring(0, 250),
+            }));
+            const context = passages.map((r, i) => {
+                const location = [r.page && `Page ${r.page}`, r.chapter].filter(Boolean).join(', ');
+                return `[${i + 1}] From "${r.bookTitle}" (${location || 'unknown page'}):\n${r.text}`;
+            }).join('\n---\n\n');
 
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-
-        const response = await handleModeQuery('companion', bookId, userQuery, userId, res, {
-            conversationHistory,
-        });
-
-        // Save to conversation if convId provided
-        if (conversationId) {
-            const messages = [
-                ...conversationHistory,
-                { role: 'user', content: userQuery },
-                { role: 'assistant', content: response.answerText },
-            ];
-
-            const convExists = await query('SELECT id FROM conversations WHERE id = $1', [conversationId]);
-            if (convExists.rows.length > 0) {
-                await query(
-                    'UPDATE conversations SET messages = $1, updated_at = NOW() WHERE id = $2',
-                    [JSON.stringify(messages), conversationId]
-                );
+            res.setHeader('Content-Type', 'text/event-stream');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+            writeEvent(res, { type: 'metadata', citations, currentPage, totalPages });
+            const send = (text: string) => writeEvent(res, { type: 'chunk', text });
+            let answerText: string;
+            if (companion && !passages.length) {
+                answerText = `I couldn't find a matching passage through page ${currentPage}. Try naming a character or quoting a line you've read.`;
+                send(answerText);
             } else {
-                await query(
-                    `INSERT INTO conversations (id, user_id, book_id, mode, messages, created_at, updated_at)
-                     VALUES ($1, $2, $3, 'companion', $4, NOW(), NOW())`,
-                    [conversationId, userId, bookId, JSON.stringify(messages)]
+                const response = await generateStructuredResponseStream(userQuery, context, citations, send, prompt);
+                answerText = response.answerText;
+            }
+
+            if (conversationId) {
+                const turns: Turn[] = [
+                    { role: 'user', content: userQuery, maxPage: currentPage },
+                    { role: 'assistant', content: answerText, maxPage: currentPage },
+                ];
+                const updated = await query(
+                    `UPDATE conversations
+                     SET messages = COALESCE(messages, '[]'::jsonb) || $6::jsonb, updated_at = NOW()
+                     WHERE id = $1 AND user_id = $2 AND book_id = $3 AND mode = $4
+                     AND character_id IS NOT DISTINCT FROM $5::uuid`,
+                    [...scope, JSON.stringify(turns)], 1
                 );
+                if (updated.rowCount !== 1) throw new Error('Conversation unavailable');
             }
-        }
-
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-    } catch (error: any) {
-        console.error('Companion mode error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: 'Failed to process companion query', message: error.message });
-        } else {
-            res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
+            writeEvent(res, { type: 'done' });
+            res.end();
+        } catch {
+            const message = 'Could not complete this request. Please try again.';
+            if (!res.headersSent) return res.status(500).json({ error: message });
+            writeEvent(res, { type: 'error', message });
             res.end();
         }
-    }
-});
+    };
+}
 
-/**
- * POST /api/mode/character
- * Character Voice mode — talk to a character in-character
- */
-router.post('/character', authenticateToken, async (req: Request, res: Response) => {
-    try {
-        const userId = req.user!.userId;
-        const { bookId, characterId, query: userQuery, conversationId } = req.body;
-
-        if (!bookId || !characterId || !userQuery) {
-            return res.status(400).json({ error: 'bookId, characterId, and query are required' });
-        }
-
-        let conversationHistory: any[] = [];
-        if (conversationId) {
-            const convResult = await query(
-                'SELECT messages FROM conversations WHERE id = $1',
-                [conversationId]
-            );
-            if (convResult.rows.length > 0) {
-                conversationHistory = convResult.rows[0].messages || [];
-            }
-        }
-
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-
-        const response = await handleModeQuery('character_voice', bookId, userQuery, userId, res, {
-            characterId,
-            conversationHistory,
-        });
-
-        if (conversationId) {
-            const messages = [
-                ...conversationHistory,
-                { role: 'user', content: userQuery },
-                { role: 'assistant', content: response.answerText },
-            ];
-            const convExists = await query('SELECT id FROM conversations WHERE id = $1', [conversationId]);
-            if (convExists.rows.length > 0) {
-                await query('UPDATE conversations SET messages = $1, updated_at = NOW() WHERE id = $2',
-                    [JSON.stringify(messages), conversationId]);
-            } else {
-                await query(
-                    `INSERT INTO conversations (id, user_id, book_id, character_id, mode, messages, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, 'character_voice', $5, NOW(), NOW())`,
-                    [conversationId, userId, bookId, characterId, JSON.stringify(messages)]
-                );
-            }
-        }
-
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-    } catch (error: any) {
-        console.error('Character voice mode error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: 'Failed to process character query', message: error.message });
-        } else {
-            res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
-            res.end();
-        }
-    }
-});
-
-/**
- * POST /api/mode/pov
- * Multi-POV Replay mode — scene from multiple perspectives
- */
-router.post('/pov', authenticateToken, async (req: Request, res: Response) => {
-    try {
-        const userId = req.user!.userId;
-        const { bookId, characterIds, sceneDescription } = req.body;
-
-        if (!bookId || !characterIds?.length || !sceneDescription) {
-            return res.status(400).json({ error: 'bookId, characterIds, and sceneDescription are required' });
-        }
-
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-
-        const response = await handleModeQuery('multi_pov', bookId, sceneDescription, userId, res, {
-            characterIds,
-            sceneDescription,
-        });
-
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-    } catch (error: any) {
-        console.error('Multi-POV mode error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: 'Failed to process POV query', message: error.message });
-        } else {
-            res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
-            res.end();
-        }
-    }
-});
-
-/**
- * POST /api/mode/motive
- * Motive Decoder mode — deep character psychology analysis
- */
-router.post('/motive', authenticateToken, async (req: Request, res: Response) => {
-    try {
-        const userId = req.user!.userId;
-        const { bookId, characterId, action, query: userQuery } = req.body;
-
-        if (!bookId || !characterId) {
-            return res.status(400).json({ error: 'bookId and characterId are required' });
-        }
-
-        const searchQuery = action || userQuery || `Why did this character do what they did?`;
-
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-
-        const response = await handleModeQuery('motive_decoder', bookId, searchQuery, userId, res, {
-            characterId,
-            action,
-        });
-
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-    } catch (error: any) {
-        console.error('Motive decoder mode error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: 'Failed to process motive query', message: error.message });
-        } else {
-            res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
-            res.end();
-        }
-    }
-});
-
-/**
- * POST /api/mode/whatif
- * What-If Explorer mode — alternate paths grounded in character
- */
-router.post('/whatif', authenticateToken, async (req: Request, res: Response) => {
-    try {
-        const userId = req.user!.userId;
-        const { bookId, characterId, scenario } = req.body;
-
-        if (!bookId || !characterId || !scenario) {
-            return res.status(400).json({ error: 'bookId, characterId, and scenario are required' });
-        }
-
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-
-        const response = await handleModeQuery('what_if', bookId, scenario, userId, res, {
-            characterId,
-            scenario,
-        });
-
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-    } catch (error: any) {
-        console.error('What-if mode error:', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: 'Failed to process what-if query', message: error.message });
-        } else {
-            res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
-            res.end();
-        }
-    }
-});
+router.post('/companion', authenticateToken, modeHandler('companion'));
+router.post('/character', authenticateToken, modeHandler('character_voice'));
+router.post('/pov', authenticateToken, modeHandler('multi_pov'));
+router.post('/motive', authenticateToken, modeHandler('motive_decoder'));
+router.post('/whatif', authenticateToken, modeHandler('what_if'));
 
 export default router;

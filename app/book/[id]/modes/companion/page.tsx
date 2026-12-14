@@ -3,14 +3,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useChatStore } from '@/lib/store';
-import { modeAPI, progressAPI } from '@/app/lib/api';
-import { useAuth } from '@/app/components/AuthProvider';
+import { useModeThread } from '../useModeThread';
+import { progressAPI } from '@/app/lib/api';
 
 import { ChatInput } from '@/components/chat/ChatInput';
 import { MessageList } from '@/components/chat/MessageList';
 import {
-    Coffee, ArrowLeft, BookOpen, Loader2, Sparkles,
-    MessageSquare, HelpCircle, Compass, Lightbulb, Settings
+    Coffee, ArrowLeft, BookOpen, Loader2,
+    HelpCircle, Compass, Lightbulb, Settings
 } from 'lucide-react';
 import { ModeConfigModal } from '@/components/chat/ModeConfigModal';
 
@@ -24,22 +24,14 @@ const QUICK_ACTIONS = [
 export default function CompanionModePage() {
     const params = useParams();
     const router = useRouter();
-    const {
-        selectedBook, messages, addMessage, updateLastMessage, setLastMessageCitations, clearMessages, isLoading, setIsLoading, readingProgress, setReadingProgress
-    } = useChatStore();
-    const { isAuthenticated, loading: authLoading } = useAuth();
-
+    const selectedBook = useChatStore(state => state.selectedBook);
+    const [readingProgress, setReadingProgress] = useState<{ currentPage: number; totalPages: number | null } | null>(null);
+    const [progressError, setProgressError] = useState(false);
     const [isConfigOpen, setIsConfigOpen] = useState(false);
-    const [conversationId] = useState(`comp-${Date.now()}-${Math.random().toString(36).substring(7)}`);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
 
     const bookId = params.id as string;
-
-    // Auth guard
-    useEffect(() => {
-        if (!authLoading && !isAuthenticated) router.push('/login');
-    }, [authLoading, isAuthenticated, router]);
 
     // Mouse spotlight
     useEffect(() => {
@@ -54,57 +46,26 @@ export default function CompanionModePage() {
         return () => window.removeEventListener('mousemove', handleMouseMove);
     }, []);
 
-    // Load progress and clear messages for new session
     useEffect(() => {
-        clearMessages();
-        if (!bookId) return;
-        progressAPI.get(bookId).then((data) => {
-            if (data.progress) {
-                setReadingProgress({
-                    currentPage: data.progress.currentPage,
-                    totalPages: data.progress.totalPages,
-                });
-            }
-        }).catch(() => {});
-    }, [bookId, clearMessages, setReadingProgress]);
+        let active = true;
+        progressAPI.get(bookId)
+            .then(data => { if (active) setReadingProgress(data.progress); })
+            .catch(() => { if (active) setProgressError(true); });
+        return () => { active = false; };
+    }, [bookId]);
+
+    const { messages, isLoading, handleSendMessage } = useModeThread({
+        bookId,
+        maxPage: readingProgress?.currentPage ?? 1,
+        onPage: page => setReadingProgress(prev => ({ currentPage: page, totalPages: prev?.totalPages ?? null })),
+    });
 
     // Auto-scroll
     useEffect(() => {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, [messages]);
 
-    const handleSendMessage = async (message: string) => {
-        addMessage({ role: 'user', content: message });
-        setIsLoading(true);
-
-        // Add empty assistant message that will be populated via stream
-        addMessage({ role: 'assistant', content: '', citations: [] });
-
-        try {
-            await modeAPI.companion(
-                {
-                    bookId,
-                    query: message,
-                    conversationId: conversationId || undefined,
-                },
-                (chunk) => {
-                    updateLastMessage(chunk);
-                },
-                (metadata) => {
-                    if (metadata.citations) {
-                        setLastMessageCitations(metadata.citations);
-                    }
-                }
-            );
-        } catch (error) {
-            console.error('Companion mode error:', error);
-            updateLastMessage("\n\nOops, something went wrong on my end. Try asking again? 😅");
-        } finally {
-            setIsLoading(false);
-        }
-    };
-
-    if (authLoading) {
+    if (!readingProgress && !progressError) {
         return (
             <div className="min-h-screen bg-black flex items-center justify-center">
                 <Loader2 className="w-8 h-8 text-amber-500 animate-spin" />
@@ -132,7 +93,7 @@ export default function CompanionModePage() {
                             onClick={() => setIsConfigOpen(true)}
                             className="flex items-center gap-1.5 mt-1 px-2.5 py-0.5 rounded-full bg-teal-500/10 border border-teal-500/20 text-[10px] text-teal-400 hover:bg-teal-500/20 transition-colors self-start"
                         >
-                            🔒 Spoiler-free up to Page {readingProgress?.currentPage || '?'}
+                            {progressError ? 'Progress unavailable · searching page 1 only' : `Search through page ${readingProgress?.currentPage}`}
                         </button>
                     </div>
                 </div>
@@ -164,7 +125,7 @@ export default function CompanionModePage() {
                         Open Book to Read
                     </button>
                     <p className="text-xs text-gray-400 text-center px-4">
-                        Your companion will automatically sync with your reading progress. No spoilers ahead!
+                        Companion searches through your saved page. Reopen this mode after reading further to refresh the limit.
                     </p>
                 </div>
             </ModeConfigModal>
@@ -183,7 +144,7 @@ export default function CompanionModePage() {
                                 </div>
                                 <h2 className="text-xl font-bold text-teal-50">Hey! Ready to chat about the book? 📖</h2>
                                 <p className="text-teal-100/60 text-sm leading-relaxed">
-                                    I've read up to the same page as you. Let's discuss what's happened, gossip about the characters, or try to figure out what's coming next. No spoilers, I promise!
+                                    Discuss what you’ve read, gossip about the characters, or guess what might happen next. I’ll search only the pages you’ve reached.
                                 </p>
                             </div>
 

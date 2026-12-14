@@ -29,18 +29,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const setStoreUserId = useChatStore((state) => state.setUserId);
 
     useEffect(() => {
-        // Check for stored token on mount
-        const storedToken = localStorage.getItem('token');
-        const storedUser = localStorage.getItem('user');
-
-        if (storedToken && storedUser) {
-            const parsedUser = JSON.parse(storedUser);
-            setToken(storedToken);
-            setUser(parsedUser);
-            // Sync with store
-            setStoreUserId(parsedUser.id);
+        try {
+            const storedToken = localStorage.getItem('token');
+            const storedUser = localStorage.getItem('user');
+            if (storedToken && storedUser) {
+                const parsedUser: unknown = JSON.parse(storedUser);
+                if (!parsedUser || typeof parsedUser !== 'object'
+                    || !('id' in parsedUser) || typeof parsedUser.id !== 'string'
+                    || !('email' in parsedUser) || typeof parsedUser.email !== 'string') {
+                    throw new Error('Invalid saved sign-in.');
+                }
+                setToken(storedToken);
+                setUser({ id: parsedUser.id, email: parsedUser.email,
+                    name: 'name' in parsedUser && typeof parsedUser.name === 'string' ? parsedUser.name : undefined });
+                setStoreUserId(parsedUser.id);
+            }
+        } catch {
+            try {
+                localStorage.removeItem('token');
+                localStorage.removeItem('user');
+            } catch { /* Storage may be inaccessible in private browsing. */ }
+        } finally {
+            setLoading(false);
         }
-        setLoading(false);
     }, [setStoreUserId]);
 
     const login = (newToken: string, newUser: User) => {
@@ -58,7 +69,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         localStorage.removeItem('user');
         setToken(null);
         setUser(null);
-        // Reset store user
+        // Do not carry the last opened book or legacy conversation across sessions.
+        const state = useChatStore.getState();
+        state.setSelectedBook(null);
+        state.setConversationId(null);
+        state.setSelectedCharacter(null);
+        state.setActiveMode(null);
+        state.setReadingProgress(null);
+        state.clearMessages();
         setStoreUserId('demo-user');
         router.push('/login');
     };

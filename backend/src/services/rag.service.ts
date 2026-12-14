@@ -30,7 +30,7 @@ export async function ragQuery(
 ): Promise<RAGResponse> {
     const { bookId, k = 5, persona = 'friend', userMemory } = options;
 
-    console.log(`🔍 RAG Query: "${query}" (k=${k}, persona=${persona})`);
+    console.log(`🔍 RAG query (k=${k}, persona=${persona})`);
 
     // Step 1: Check Intent
     const intent = await classifyQueryIntent(query);

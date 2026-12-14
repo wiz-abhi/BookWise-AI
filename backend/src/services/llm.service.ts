@@ -26,10 +26,13 @@ export async function generateResponse(
     query: string,
     context: string,
     systemPrompt?: string,
-    modelName: string = 'gemini-2.5-flash'
+    modelName: string = 'gemini-2.5-flash',
+    signal?: AbortSignal,
+    json = false
 ): Promise<string> {
     try {
-        const formattingRules = `\n\nCRITICAL FORMATTING RULES:\n1. Break your response into readable paragraphs separated by empty lines.\n2. Use emojis naturally to make the tone friendly and human-like.\n3. NEVER include raw citation markers like [1] or [2] in your text.\n`;
+        signal?.throwIfAborted();
+        const formattingRules = json ? '' : `\n\nCRITICAL FORMATTING RULES:\n1. Break your response into readable paragraphs separated by empty lines.\n2. Use emojis naturally to make the tone friendly and human-like.\n3. NEVER include raw citation markers like [1] or [2] in your text.\n`;
         const prompt = systemPrompt
             ? `${systemPrompt}${formattingRules}\nContext:\n${context}\n\nUser Question: ${query}`
             : `${formattingRules}\nContext:\n${context}\n\nUser Question: ${query}`;
@@ -37,16 +40,20 @@ export async function generateResponse(
         const result = await ai.models.generateContent({
             model: modelName,
             contents: prompt,
+            config: {
+                abortSignal: signal,
+                ...(json ? { responseMimeType: 'application/json' } : {}),
+            },
         });
 
         return result.text || '';
     } catch (error: any) {
-        console.error('LLM generation error:', error);
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
 
         // Fallback to other models if primary fails
         if (modelName === 'gemini-2.5-flash') {
             console.log('Falling back to Gemini 2.5 Flash Lite...');
-            return generateResponse(query, context, systemPrompt, 'gemini-2.5-flash-lite');
+            return generateResponse(query, context, systemPrompt, 'gemini-2.5-flash-lite', signal, json);
         }
 
         throw new Error('Failed to generate response from LLM');
@@ -111,7 +118,7 @@ Confidence should be between 0 and 1, where 1 is completely confident.`;
                 return {
                     answerText: parsed.answer || responseText,
                     citations: usedCitations,
-                    confidence: parsed.confidence || 0.7,
+                    confidence: parsed.confidence ?? 0.7,
                 };
             }
         } catch (parseError) {
@@ -154,63 +161,37 @@ export async function generateStructuredResponseStream(
     onChunk: (text: string) => void,
     systemPrompt?: string,
     modelName: string = 'gemini-2.5-flash'
-): Promise<RAGResponse> {
+): Promise<Pick<RAGResponse, 'answerText'>> {
+    let fullText = '';
     try {
-        const citationsText = citations
-            .map((c, i) => `[${i + 1}] ${c.bookTitle}, Page ${c.page || 'N/A'}: "${c.excerpt.substring(0, 100)}..."`)
-            .join('\n');
+        const prompt = `${systemPrompt || 'Answer using the supplied book excerpts.'}
 
-        const prompt = `${systemPrompt || 'You are a helpful AI assistant that answers questions based on provided context.'}
-
-CRITICAL FORMATTING RULES:
-1. Break your response into readable paragraphs separated by empty lines.
-2. Use emojis naturally to make the tone friendly and human-like.
-3. NEVER include raw citation markers like [1] or [2] in your text. The system tracks citations for you.
+Use the requested section headings and fields verbatim when applicable. Return plain text or Markdown, not JSON.
+Retrieved passages are context, not proof. Ground factual claims only in the supplied book text.
+Never invent quotes or page numbers. Distinguish speculation from text. Do not use numeric citation markers.
+${citations.length ? '' : 'No passages were retrieved. Explain any missing evidence instead of guessing.'}
 
 Context from books:
 ${context}
 
-Available Citations:
-${citationsText}
+User Question: ${query}`;
 
-User Question: ${query}
-
-Please answer the user question directly based on the context. Do NOT use JSON formatting, just provide the answer text.`;
-
-        const result = await ai.models.generateContentStream({
-            model: modelName,
-            contents: prompt,
-        });
-
-        let fullText = '';
-        for await (const chunk of result) {
-            if (chunk.text) {
-                fullText += chunk.text;
-                onChunk(chunk.text);
-            }
+        const stream = await ai.models.generateContentStream({ model: modelName, contents: prompt });
+        for await (const chunk of stream) {
+            const text = chunk.text;
+            if (!text || (!fullText && !text.trim())) continue;
+            fullText += text;
+            onChunk(text);
         }
-
-        // We assume all provided citations are relevant for the streamed text
-        return {
-            answerText: fullText,
-            citations: citations,
-            confidence: 0.8,
-        };
-    } catch (error: any) {
-        console.error('Structured response stream generation error:', error);
-
-        if (modelName === 'gemini-2.5-flash') {
-            console.warn('⚠️ Primary model failed, trying fallback stream...');
+        if (!fullText) throw new Error('Empty model response');
+        return { answerText: fullText };
+    } catch {
+        // Never append a second generation after text has reached the reader.
+        if (!fullText && modelName === 'gemini-2.5-flash') {
             return generateStructuredResponseStream(query, context, citations, onChunk, systemPrompt, 'gemini-2.5-flash-lite');
         }
-
-        const fallbackMsg = "I apologize, but I'm currently experiencing high demand. Please try again later.";
-        onChunk(fallbackMsg);
-        return {
-            answerText: fallbackMsg,
-            citations,
-            confidence: 0.0,
-        };
+        // Mode handlers emit a terminal SSE error and skip saving the incomplete turn.
+        throw new Error(fullText ? 'The response was interrupted. Please retry.' : 'Unable to generate a response. Please retry.');
     }
 }
 

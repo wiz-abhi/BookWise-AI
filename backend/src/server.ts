@@ -6,6 +6,8 @@ import morgan from 'morgan';
 // dotenv loaded in ./env
 import path from 'path';
 import { initializeStorage } from './services/storage.service';
+import { assertIngestionReady } from './services/ingestion.service';
+import pool from './db';
 import uploadRoutes from './routes/upload';
 import queryRoutes from './routes/query';
 import userRoutes from './routes/user';
@@ -29,6 +31,34 @@ app.use(morgan('dev')); // Logging
 // Health check endpoint
 app.get('/health', (req: Request, res: Response) => {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Keep the liveness probe cheap; readiness checks dependencies needed to ingest.
+let readinessProbe: Promise<void> | undefined;
+function checkReadiness(): Promise<void> {
+    if (readinessProbe) return readinessProbe;
+    readinessProbe = (async () => {
+        // node-postgres supports a per-call timeout; its QueryConfig type omits it.
+        const check = {
+            text: `SELECT to_regclass('public.ingestion_jobs') IS NOT NULL
+                       AND to_regclass('public.reading_progress') IS NOT NULL
+                       AND to_regclass('public.characters') IS NOT NULL AS schema_ready`,
+            query_timeout: 2_500,
+        };
+        const result = await pool.query<{ schema_ready: boolean }>(check);
+        if (!result.rows[0]?.schema_ready) throw new Error('Database schema is incomplete.');
+        await assertIngestionReady();
+    })().finally(() => { readinessProbe = undefined; });
+    return readinessProbe;
+}
+
+app.get('/ready', async (_req: Request, res: Response) => {
+    try {
+        await checkReadiness();
+        res.json({ status: 'ready' });
+    } catch {
+        res.status(503).json({ status: 'not_ready' });
+    }
 });
 
 // API Routes

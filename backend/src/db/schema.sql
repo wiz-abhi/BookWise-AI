@@ -1,3 +1,6 @@
+-- BookWise baseline 000. Run npm --prefix backend run migrate, not this file alone.
+-- Append upgrades to migrations/; do not edit an applied migration.
+
 -- Enable pgvector extension
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -35,7 +38,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   page INTEGER,
   chunk_index INTEGER NOT NULL,
   text TEXT NOT NULL,
-  embedding vector(768), -- Local model Xenova/all-mpnet-base-v2 uses 768 dimensions
+  embedding vector(768), -- Keep this width aligned with EMBEDDING_DIMS
   metadata JSONB DEFAULT '{}',
   created_at TIMESTAMP DEFAULT NOW()
 );

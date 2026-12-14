@@ -2,33 +2,30 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { useChatStore, Character } from '@/lib/store';
+import { CastRequired, RetrievedPassages } from '../cast';
+import { useChatStore, Character, Citation } from '@/lib/store';
 import { modeAPI } from '@/app/lib/api';
-import { useAuth } from '@/app/components/AuthProvider';
 import { Eye, Loader2, Check, Settings, ArrowLeft } from 'lucide-react';
 import { ModeConfigModal } from '@/components/chat/ModeConfigModal';
 import { MultiPovStreamRenderer } from '@/components/chat/MultiPovStreamRenderer';
 
 export default function MultiPOVModePage() {
+    return <CastRequired minimum={2}>{characters => <ModeSession characters={characters} />}</CastRequired>;
+}
+
+function ModeSession({ characters }: { characters: Character[] }) {
     const params = useParams();
     const router = useRouter();
     const { selectedBook } = useChatStore();
-    const { isAuthenticated, loading: authLoading } = useAuth();
 
-    const [characters, setCharacters] = useState<Character[]>([]);
     const [selectedChars, setSelectedChars] = useState<string[]>([]);
     const [isConfigOpen, setIsConfigOpen] = useState(false);
     const [sceneDescription, setSceneDescription] = useState('');
-    const [result, setResult] = useState<{ answer: string; citations: any[] } | null>(null);
+    const [result, setResult] = useState<{ answer: string; citations: Citation[] } | null>(null);
     const [loading, setLoading] = useState(false);
-    const [loadingChars, setLoadingChars] = useState(true);
     const containerRef = useRef<HTMLDivElement>(null);
 
     const bookId = params.id as string;
-
-    useEffect(() => {
-        if (!authLoading && !isAuthenticated) router.push('/login');
-    }, [authLoading, isAuthenticated, router]);
 
     useEffect(() => {
         const handleMouseMove = (e: MouseEvent) => {
@@ -42,15 +39,8 @@ export default function MultiPOVModePage() {
         return () => window.removeEventListener('mousemove', handleMouseMove);
     }, []);
 
-    useEffect(() => {
-        if (!bookId) return;
-        modeAPI.getCharacters(bookId)
-            .then((data) => setCharacters(data.characters || []))
-            .catch(console.error)
-            .finally(() => setLoadingChars(false));
-    }, [bookId]);
-
     const toggleCharacter = (id: string) => {
+        setResult(null);
         setSelectedChars(prev =>
             prev.includes(id) ? prev.filter(c => c !== id) : prev.length < 4 ? [...prev, id] : prev
         );
@@ -84,14 +74,6 @@ export default function MultiPOVModePage() {
         }
     };
 
-    if (authLoading || loadingChars) {
-        return (
-            <div className="min-h-screen bg-[#0d0d0d] flex items-center justify-center">
-                <Loader2 className="w-8 h-8 text-indigo-500 animate-spin" />
-            </div>
-        );
-    }
-
     return (
         <div ref={containerRef} className="min-h-screen bg-[#0d0d0d] text-gray-100 pt-16 sm:pt-28 pb-32 px-4 sm:px-6 relative">
             <div className="absolute inset-0 bg-gradient-to-br from-indigo-900/10 to-black pointer-events-none" />
@@ -106,6 +88,7 @@ export default function MultiPOVModePage() {
             </button>
 
             <button
+                disabled={loading}
                 onClick={() => setIsConfigOpen(true)}
                 className="fixed top-6 right-6 z-50 p-3 rounded-full glass-panel border border-white/10 text-gray-400 hover:text-white hover:bg-white/10 transition-all hover:scale-110 hover:shadow-[0_0_15px_rgba(255,255,255,0.2)]"
                 title="Configure Mode"
@@ -165,6 +148,12 @@ export default function MultiPOVModePage() {
                         <h2 className="text-2xl font-bold text-white text-center">Multi-POV Replay</h2>
                         <p className="text-sm text-gray-400 text-center max-w-md">Experience the same scene from the perspectives of your selected characters.</p>
 
+                        <button onClick={() => setIsConfigOpen(true)} className="underline text-indigo-300">
+                            {selectedChars.length
+                                ? characters.filter(c => selectedChars.includes(c.id)).map(c => c.name).join(', ')
+                                : 'Choose 2–4 characters'}
+                        </button>
+
                         {/* Scene Description */}
                         <div className="glass-panel rounded-2xl p-6 border-white/10 space-y-3 w-full">
                             <label className="text-sm font-semibold text-white flex items-center gap-2">
@@ -199,20 +188,9 @@ export default function MultiPOVModePage() {
                     <div className="space-y-6 animate-fade-in max-w-3xl mx-auto">
                         <MultiPovStreamRenderer content={result.answer} />
 
-                        {result.citations?.length > 0 && (
-                            <div className="glass-panel rounded-xl p-4 border-white/10">
-                                <p className="text-xs text-gray-500 font-medium uppercase tracking-wider mb-3">Sources</p>
-                                <div className="flex flex-wrap gap-2">
-                                    {result.citations.map((c: any, i: number) => (
-                                        <span key={i} className="px-2.5 py-1 text-xs rounded-lg bg-white/5 border border-white/10 text-gray-400">
-                                            {c.bookTitle} · p.{c.page || '?'}
-                                        </span>
-                                    ))}
-                                </div>
-                            </div>
-                        )}
-
+                        <RetrievedPassages citations={result.citations} />
                         <button
+                            disabled={loading}
                             onClick={() => { setResult(null); setSelectedChars([]); setSceneDescription(''); }}
                             className="text-sm text-gray-500 hover:text-white transition-colors flex items-center gap-2"
                         >

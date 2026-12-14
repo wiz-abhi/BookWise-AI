@@ -102,7 +102,6 @@ Format responses with markdown where appropriate, but keep the voice natural and
 
 function buildMultiPOVPrompt(params: ModeParams): string {
     const characters = params.characters || [];
-    const charNames = characters.map(c => c.name).join(', ');
     const charDetails = characters.map(c => {
         return `- **${c.name}**: ${c.description}. Personality: ${c.traits.personality?.join(', ') || 'complex'}`;
     }).join('\n');
@@ -118,7 +117,8 @@ Scene to retell: ${params.sceneDescription || '(The user will specify the scene)
 
 Format your response as follows:
 For each character, write a section with:
-### Through ${'{character name}'}'s Eyes
+### POV: {character name}
+Replace {character name} with the actual name. Start at the first heading with no preamble.
 Then write 2-4 paragraphs of first-person narrative showing:
 - What they noticed in the scene (what details would THIS character focus on?)
 - Their internal thoughts and emotional reactions
@@ -132,7 +132,7 @@ Important rules:
 4. Highlight contradictions between perspectives (what one character misses, another notices)
 5. Use vocabulary and tone appropriate to each character's voice as established in the book
 
-Use "---" dividers between perspectives.`;
+Separate perspectives only with a new ### POV: heading. Do not add other headings.`;
 }
 
 function buildMotiveDecoderPrompt(params: ModeParams): string {
@@ -147,31 +147,20 @@ ${charInfo}
 The user wants to understand WHY a character made a specific choice or behaved a certain way.
 ${params.action ? `\nSpecific action/behavior to analyze: "${params.action}"` : ''}
 
-Structure your analysis EXACTLY as follows:
+Use this exact plain-text template. No introductory text, extra headings or styling.
+Write each field on a single line. Repeat the EVIDENCE section for each distinct interpretation.
+Only include claims grounded in the supplied excerpts. If the text does not support an answer, say so in plain language instead of filling in the template.
 
-### 🎯 The Action
-Briefly restate what the character did and its context in the story.
+### PSYCH PROFILE
+Core Motivation: Summarize the specific choice and most likely motive, acknowledging uncertainty.
+Traits: comma-separated relevant traits
 
-### 📖 Evidence Trail
-Present 3-5 pieces of textual evidence that illuminate the character's motivation. For each:
-- Quote or closely paraphrase the relevant passage
-- Explain what it reveals about the character's psychology
-- Connect it to the specific action being analyzed
+### EVIDENCE
+Claim: Explain how this detail supports the motive or points to a competing explanation.
+Support: Paraphrase the relevant passage, including its page if provided. Do not invent quotes or pages.
+Strength: Strong, Moderate or Inferred (choose one)
 
-### 🧠 Psychological Analysis
-Synthesize the evidence into a coherent psychological explanation. Consider:
-- Conscious vs. unconscious motivations
-- Past experiences that shaped this decision
-- Internal conflicts the character was navigating
-- What the character THOUGHT they were doing vs. what they were actually doing
-
-### ⚖️ Counter-Evidence
-Present at least 1-2 pieces of evidence that could support an ALTERNATIVE interpretation. Be honest about ambiguity.
-
-### 💡 Synthesis
-Your final assessment of the most likely motivation, with a confidence level and acknowledgment of what remains uncertain.
-
-CRITICAL: Every claim must be grounded in the actual text. NO generic personality assessments. Every statement needs a specific reference to something that happened in the book.`;
+Include counter-evidence where available. Do not manufacture observations to fill out the format.`;
 }
 
 function buildWhatIfPrompt(params: ModeParams): string {
@@ -186,9 +175,13 @@ ${charInfo}
 The user wants to explore an alternate path: What if a character had made a different choice at a pivotal moment?
 ${params.scenario ? `\nScenario: "${params.scenario}"` : ''}
 
-Your task:
+Use exactly two headings, ### CANON and ### ALTERNATE. No preamble.
+
+### CANON
 1. **Acknowledge the divergence point**: Identify the exact moment in the text where the alternate choice would occur
 2. **Character fidelity check**: Based on the character's established traits, explain how plausible this alternate choice would be (would they EVER actually do this?)
+
+### ALTERNATE
 3. **Ripple effects**: Trace the likely consequences through the story, considering:
    - How would other characters react?
    - What relationships would change?
@@ -202,5 +195,5 @@ CRITICAL RULES:
 - Acknowledge where the alternate path is speculative vs. well-supported by the text
 - The alternate path should feel like it belongs in the same world as the original story
 
-Format with clear markdown headings and engaging narrative prose.`;
+Use engaging narrative prose. If the divergence point cannot be established from the excerpts, explain what is missing in plain text instead.`;
 }

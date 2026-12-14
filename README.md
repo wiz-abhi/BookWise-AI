@@ -5,7 +5,7 @@ A production-ready RAG-based web application that allows users to upload books a
 ## 🚀 Features
 
 - **Multi-format Support**: Upload PDF, EPUB, and TXT files
-- **Smart Ingestion**: Automatic text extraction with OCR fallback for scanned pages
+- **Smart Ingestion**: Extract text from PDF, EPUB and TXT files. Run OCR on image-only PDFs before uploading
 - **RAG-Powered Chat**: Context-aware conversations with accurate citations
 - **User Memory**: Save quotes, preferences, and reading goals
 - **Persona Modes**: Switch between Scholar, Friend, and Quizzer personalities
@@ -23,21 +23,20 @@ A production-ready RAG-based web application that allows users to upload books a
 ### Backend
 - **Node.js/TypeScript** with Express
 - **Neon DB** (Serverless PostgreSQL with pgvector)
-- **Gemini 2.0 Flash** for LLM (with Gemini 1.5 Pro fallback)
-- **Gemini text-embedding-001** for embeddings
+- **Gemini** for chat and character analysis
+- **Gemini embeddings** with 768 dimensions
 - **Bull** for job queue (Redis)
-- **Tesseract.js** for OCR
 
 ### Storage
 - Local filesystem (development)
-- MinIO (S3-compatible, production)
+- Backblaze B2 (S3-compatible, optional)
 
 ## 📋 Prerequisites
 
-- Node.js 20+ and npm
+- Node.js 22.3+ and npm
 - Neon DB account (free tier available)
 - Gemini API key (Pro subscription recommended)
-- Docker and Docker Compose (for Redis and MinIO)
+- Docker and Docker Compose for Redis, or a reachable Redis instance
 
 ## 🏗️ Local Development Setup
 
@@ -55,32 +54,30 @@ cd ..
 
 ### 2. Set Up Environment Variables
 
-Copy the example environment file and fill in your credentials:
+For a new checkout, copy both templates. Do not overwrite existing configuration.
 
 ```bash
 cp env.example .env
+cp backend/.env.example backend/.env
 ```
 
-Edit `.env` with your actual values:
-- `DATABASE_URL`: Your Neon DB connection string
-- `GEMINI_API_KEY`: Your Gemini API key
-- `JWT_SECRET`: A secure random string
+- Frontend: set `NEXT_PUBLIC_API_URL` in the root `.env` (locally, `http://localhost:3001/api`). Keep credentials out of public variables.
+- Backend: set `DATABASE_URL`, `REDIS_URL`, `GEMINI_API_KEY`, `FRONTEND_URL` and a stable random `JWT_SECRET` (at least 32 characters) in `backend/.env`. Use a secret manager for production. Changing the signing secret invalidates existing tokens.
+- Use `STORAGE_TYPE=local` for development or configure a private B2 bucket for shared storage.
 
-### 3. Set Up Neon DB
+### 3. Create or upgrade the database
 
-1. Create a free account at [neon.tech](https://neon.tech)
-2. Create a new project and database
-3. Copy the connection string to your `.env` file
-4. Run the schema migration:
+Use a dedicated PostgreSQL database with pgvector available, for example a [Neon](https://neon.tech) project. Set the backend's `DATABASE_URL` to the intended database, including TLS options for remote connections. **Back up existing databases before upgrading.** From the project root, after installing backend dependencies:
 
 ```bash
-# Connect to your Neon DB and run the schema
-psql $DATABASE_URL -f backend/src/db/schema.sql
+npm --prefix backend run migrate
 ```
+
+Use the same command for new and existing installations. Running `schema.sql` alone omits character and reading-progress support. The migration runner converts legacy conversation IDs in place and records applied versions. See [migration and release notes](docs/DEPLOYMENT.md) for verification and recovery.
 
 ### 4. Start Docker Services
 
-Start Redis and MinIO (optional):
+Start Redis (required for ingestion) unless using an external instance:
 
 ```bash
 docker-compose up -d
@@ -100,7 +97,6 @@ npm run dev
 The application will be available at:
 - Frontend: http://localhost:3000
 - Backend API: http://localhost:3001
-- MinIO Console: http://localhost:9001 (minioadmin/minioadmin)
 
 ## 📁 Project Structure
 
@@ -136,44 +132,42 @@ bookbuddy/
 
 ### Backend
 - `npm run dev` - Start development server with hot reload
+- `npm run migrate` - Apply pending database migrations and validate the schema
 - `npm run build` - Compile TypeScript
 - `npm start` - Start production server
 - `npm test` - Run tests
 
 ## 🌐 API Endpoints
 
-- `GET /health` - Health check
+For authenticated requests send `Authorization: Bearer <token>` using a token returned by `POST /api/auth/login`.
+
+- `GET /health` - Process liveness
+- `GET /ready` - Readiness, including the migrated database schema and Redis
 - `POST /api/upload` - Upload a book
 - `GET /api/ingest/status/:jobId` - Check ingestion status
 - `POST /api/query` - Query with RAG
 - `POST /api/chat/:convId/message` - Send chat message
-- `GET /api/book/:id/quotes` - Get saved quotes
+- `GET /api/book/:id/file` - Get the original book file
+- `GET /api/book/:id/pages/:page` - Read an EPUB chapter or TXT section
+- `GET /api/book/:id/quotes` - Get the signed-in user’s saved quotes
 - `POST /api/user/memory` - Save user preferences
 
 ## 🧪 Testing
 
 ```bash
-# Run backend tests
-cd backend
-npm test
-
-# Run frontend tests (to be added)
+# From the repository root after installing both dependency sets
 npm test
 ```
 
+The [offline regressions](tests/README.md) exercise real parser code and fixture-driven API and chat behavior without production services.
+
 ## 🚢 Deployment
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for detailed deployment instructions.
-
-### Quick Deploy Options
-- **Railway**: Free tier available
-- **Render**: Free tier with auto-sleep
-- **Fly.io**: Free tier with resource limits
-- **VPS**: Oracle Cloud Always Free, Google Cloud $300 credit
+Follow the [database migration and release checklist](docs/DEPLOYMENT.md). Building or starting the app does not apply database changes. For this release, see the [BookWise stability smoke checks](docs/STABILITY.md).
 
 ## 📝 Environment Variables
 
-See `env.example` for all available environment variables.
+See `env.example` (frontend) and `backend/.env.example` (server).
 
 ## 🤝 Contributing
 

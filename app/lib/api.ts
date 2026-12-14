@@ -142,43 +142,53 @@ async function handleModeStream(
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
 
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+    let receivedText = false;
 
-        buffer += decoder.decode(value, { stream: true });
-        
-        // Split by double newline which SSE uses to separate events
-        const parts = buffer.split('\n\n');
-        buffer = parts.pop() || ''; // Keep the last incomplete part in the buffer
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) throw new Error('Response ended before completion. Please retry.');
 
-        for (const part of parts) {
-            if (part.startsWith('data: ')) {
-                try {
-                    const jsonStr = part.substring(6); // remove 'data: '
-                    const parsed = JSON.parse(jsonStr);
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split(/\r?\n\r?\n/);
+            buffer = events.pop() || '';
 
-                    if (parsed.type === 'metadata') {
+            for (const event of events) {
+                const data = event.split(/\r?\n/)
+                    .filter(line => line.startsWith('data:'))
+                    .map(line => line.slice(5).trimStart())
+                    .join('\n');
+                if (!data) continue; // Heartbeats and comments.
+
+                // Malformed frames, provider errors and callback failures all reject the request.
+                const parsed = JSON.parse(data);
+                switch (parsed.type) {
+                    case 'metadata':
                         onMetadata(parsed);
-                    } else if (parsed.type === 'chunk') {
+                        break;
+                    case 'chunk':
+                        if (typeof parsed.text !== 'string') throw new Error('Invalid response chunk');
+                        if (parsed.text.trim()) receivedText = true;
                         onChunk(parsed.text);
-                    } else if (parsed.type === 'error') {
-                        throw new Error(parsed.message);
-                    } else if (parsed.type === 'done') {
-                        // Stream is finished
-                    }
-                } catch (e) {
-                    console.error('Failed to parse SSE JSON:', e);
+                        break;
+                    case 'error':
+                        throw new Error(parsed.message || 'Unable to complete the response.');
+                    case 'done':
+                        if (!receivedText) throw new Error('No answer received. Please retry.');
+                        return;
                 }
             }
         }
+    } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
     }
 }
 
 export const modeAPI = {
     /** Companion mode — reading buddy aware of your current page */
     companion: async (
-        data: { bookId: string; query: string; conversationId?: string },
+        data: { bookId: string; query: string; conversationId?: string; maxPage?: number },
         onChunk: (text: string) => void,
         onMetadata: (metadata: any) => void
     ) => {
@@ -222,8 +232,8 @@ export const modeAPI = {
     },
 
     /** Get all extracted characters for a book */
-    getCharacters: async (bookId: string) => {
-        const response = await apiRequest(`/mode/characters/${bookId}`);
+    getCharacters: async (bookId: string, signal?: AbortSignal) => {
+        const response = await apiRequest(`/mode/characters/${bookId}`, { signal });
         if (!response.ok) throw new Error('Failed to get characters');
         return response.json();
     },

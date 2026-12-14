@@ -1,59 +1,30 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { Brain, BookmarkPlus, ShieldAlert, ShieldCheck, Shield } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import { Brain, ShieldAlert, ShieldCheck, Shield } from 'lucide-react';
 
 interface MotiveStreamRendererProps {
     content: string;
     characterName: string;
 }
 
-interface Evidence {
-    claim: string;
-    quote: string;
-    strength: string;
-}
-
 export function MotiveStreamRenderer({ content, characterName }: MotiveStreamRendererProps) {
-    const [coreMotive, setCoreMotive] = useState('');
-    const [traits, setTraits] = useState<string[]>([]);
-    const [evidences, setEvidences] = useState<Evidence[]>([]);
-
-    useEffect(() => {
-        if (!content) return;
-
-        // Parse Psych Profile
-        const psychMatch = content.match(/### PSYCH PROFILE([\s\S]*?)(?=### EVIDENCE|$)/);
-        if (psychMatch) {
-            const psychLines = psychMatch[1].split('\n').map(l => l.trim()).filter(l => l);
-            const core = psychLines.find(l => l.startsWith('Core Motivation:'))?.replace('Core Motivation:', '').trim() || '';
-            const traitsStr = psychLines.find(l => l.startsWith('Traits:'))?.replace('Traits:', '').trim() || '';
-            
-            if (core) setCoreMotive(core);
-            if (traitsStr) setTraits(traitsStr.split(',').map(t => t.trim()).filter(t => t));
-        }
-
-        // Parse Evidence blocks
-        const evidenceBlocks = content.split('### EVIDENCE').slice(1);
-        const parsedEvidences = evidenceBlocks.map(block => {
-            const lines = block.split('\n').map(l => l.trim()).filter(l => l);
-            return {
-                claim: lines.find(l => l.startsWith('Claim:'))?.replace('Claim:', '').trim() || '',
-                quote: lines.find(l => l.startsWith('Quote:'))?.replace('Quote:', '').trim() || '',
-                strength: lines.find(l => l.startsWith('Strength:'))?.replace('Strength:', '').trim() || 'Inferred'
-            };
-        }).filter(e => e.claim); // Only keep if it has a claim parsed
-
-        setEvidences(parsedEvidences);
-
-    }, [content]);
-
     if (!content) return null;
 
-    if (!coreMotive && evidences.length === 0) {
+    const [profile, ...blocks] = content.trim().split(/^### EVIDENCE[ \t]*\r?$/im);
+    const match = profile.trim().match(/^### PSYCH PROFILE[ \t]*\r?\nCore Motivation:[ \t]*(.+)\r?\nTraits:[ \t]*(.+)$/i);
+    const coreMotive = match?.[1].trim();
+    const traits = Array.from(new Set(match?.[2].split(',').map(t => t.trim()).filter(Boolean)));
+    const evidences = blocks.map(block => {
+        const fields = block.trim().match(/^Claim:[ \t]*(.+)\r?\nSupport:[ \t]*(.+)\r?\nStrength:[ \t]*(Strong|Moderate|Inferred)$/i);
+        return { claim: fields?.[1].trim(), support: fields?.[2].trim(), strength: fields?.[3] || '' };
+    });
+
+    // Do not drop unparsed content or show a permanent loader on terminal errors.
+    if (!coreMotive || !evidences.length || evidences.some(e => !e.claim || !e.support)) {
         return (
-            <div className="flex justify-center items-center h-32 animate-pulse">
-                <span className="text-rose-400/50 italic text-sm">Extracting psychological profile...</span>
+            <div className="prose prose-invert break-words max-w-3xl mx-auto">
+                <ReactMarkdown disallowedElements={['img']}>{content}</ReactMarkdown>
             </div>
         );
     }
@@ -75,7 +46,7 @@ export function MotiveStreamRenderer({ content, characterName }: MotiveStreamRen
                     </div>
                     
                     {coreMotive && (
-                        <p className="text-rose-100 font-serif mb-4 text-lg">"{coreMotive}"</p>
+                        <p className="text-rose-100 font-serif mb-4 text-lg">{coreMotive}</p>
                     )}
                     
                     {traits.length > 0 && (
@@ -95,20 +66,13 @@ export function MotiveStreamRenderer({ content, characterName }: MotiveStreamRen
                 {evidences.map((evidence, idx) => (
                     <div key={idx} className="bg-[#0a0a0f] border border-white/5 rounded-xl p-5 shadow-lg relative group transition-all hover:border-rose-500/20">
                         
-                        {/* Save chip */}
-                        <button className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1.5 px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-[10px] text-gray-400 uppercase tracking-wider">
-                            <BookmarkPlus className="w-3 h-3" /> Save
-                        </button>
-
-                        <div className="pr-16 mb-4">
+                        <div className="mb-4">
                             <h4 className="text-white font-medium text-base mb-1 leading-snug">{evidence.claim}</h4>
                         </div>
                         
-                        {evidence.quote && (
-                            <blockquote className="border-l-2 border-rose-500/50 bg-rose-950/10 py-3 px-4 rounded-r-lg mb-4 italic font-serif text-gray-300 text-sm">
-                                "{evidence.quote.replace(/^"|"$/g, '')}"
-                            </blockquote>
-                        )}
+                        <p className="border-l-2 border-rose-500/50 bg-rose-950/10 py-3 px-4 rounded-r-lg mb-4 font-serif text-gray-300 text-sm">
+                            {evidence.support}
+                        </p>
                         
                         <div className="flex items-center gap-2 mt-4 pt-4 border-t border-white/5">
                             {evidence.strength.toLowerCase().includes('strong') ? (

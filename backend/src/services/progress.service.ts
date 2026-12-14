@@ -24,18 +24,21 @@ export async function updateProgress(
 export async function getProgress(
     userId: string,
     bookId: string
-): Promise<{ currentPage: number; totalPages: number | null; lastReadAt: string } | null> {
+): Promise<{ currentPage: number; totalPages: number | null; lastReadAt: string | null }> {
     const result = await query(
         `SELECT current_page, total_pages, last_read_at FROM reading_progress WHERE user_id = $1 AND book_id = $2`,
         [userId, bookId]
     );
 
-    if (result.rows.length === 0) return null;
+    // The API badge and Companion must start with the same safe bound.
+    const row = result.rows[0];
+    const totalPages = Number.isInteger(row?.total_pages) && row.total_pages > 0 ? row.total_pages : null;
+    const currentPage = Number.isInteger(row?.current_page) && row.current_page > 0 ? row.current_page : 1;
 
     return {
-        currentPage: result.rows[0].current_page,
-        totalPages: result.rows[0].total_pages,
-        lastReadAt: result.rows[0].last_read_at,
+        currentPage: Math.min(currentPage, totalPages ?? currentPage),
+        totalPages,
+        lastReadAt: row?.last_read_at ?? null,
     };
 }
 

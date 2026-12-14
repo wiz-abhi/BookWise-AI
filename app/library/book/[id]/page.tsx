@@ -1,9 +1,11 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback, useEffectEvent } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useChatStore } from '@/lib/store';
-import { queryAPI, userAPI } from '@/lib/api';
+import { getLibrary, canRead, bookStatus, type LibraryBook } from '@/components/library/listing';
+import { ReaderFallback, TextViewer } from '@/components/library/TextViewer';
+import { queryAPI } from '@/lib/api';
 import { progressAPI } from '@/app/lib/api';
 import {
     ChevronLeft,
@@ -35,14 +37,122 @@ const PDFViewer = dynamic(() => import('@/components/library/PDFViewer'), {
 });
 
 export default function BookReaderPage() {
-    const params = useParams();
+    const { id } = useParams<{ id: string }>();
+    const { user, loading } = useAuth();
     const router = useRouter();
-    const { userId, selectedBook, setSelectedBook } = useChatStore();
-    const { loading: authLoading } = useAuth();
+    useEffect(() => {
+        if (!loading && !user) router.replace('/login');
+    }, [user, loading, router]);
 
-    // PDF State
+    return user ? <LoadBook key={`${user.id}:${id}`} userId={user.id} bookId={id} /> : null;
+}
+
+interface ReaderSession {
+    selectedBook: LibraryBook;
+    userId: string;
+    initialPage: number;
+    restoreFailed: boolean;
+}
+
+function LoadBook({ bookId, userId }: { bookId: string; userId: string }) {
+    const router = useRouter();
+    const [session, setSession] = useState<ReaderSession | null>(null);
+    const [error, setError] = useState('');
+    const [attempt, setAttempt] = useState(0);
+    const setSelectedBook = useChatStore(s => s.setSelectedBook);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        async function load() {
+            try {
+                const [books, saved] = await Promise.all([
+                    getLibrary(signal),
+                    progressAPI.get(encodeURIComponent(bookId)).catch(() => null),
+                ]);
+                if (signal.aborted) return;
+                const book = books.find(b => b.id === bookId);
+                if (!book || !canRead(book)) {
+                    setError(book ? bookStatus(book) : 'Book not found in your library.');
+                    return;
+                }
+                setSelectedBook(book);
+                const page = saved?.progress?.currentPage;
+                const restoreFailed = !Number.isSafeInteger(page) || page < 1;
+                const initialPage = restoreFailed ? 1 :
+                    book.totalPages && book.totalPages > 0 ? Math.min(page, book.totalPages) : page;
+                setSession({ selectedBook: book, userId, initialPage, restoreFailed });
+            } catch {
+                if (!signal.aborted) setError('Could not load this book.');
+            }
+        }
+        void load();
+        return () => controller.abort();
+    }, [bookId, userId, setSelectedBook, attempt]);
+
+    if (session) return <Reader {...session} />;
+    return (
+        <div className="min-h-screen bg-neutral-900 text-gray-100 flex flex-col gap-4 items-center justify-center">
+            {error ? <>
+                <p role="alert">{error}</p>
+                <button onClick={() => { setError(''); setAttempt(n => n + 1); }} className="underline">Try again</button>
+                <button onClick={() => router.push('/library')} className="underline">Library</button>
+            </> : <Loader2 aria-label="Loading book" className="w-8 h-8 animate-spin" />}
+        </div>
+    );
+}
+
+interface Recognition {
+    start(): void;
+    stop(): void;
+    abort(): void;
+    onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+    onend: (() => void) | null;
+    onerror: (() => void) | null;
+}
+
+function Reader({ selectedBook, userId, initialPage, restoreFailed }: ReaderSession) {
+    const router = useRouter();
+    const bookId = selectedBook.id;
     const [numPages, setNumPages] = useState<number | null>(null);
-    const [pageNumber, setPageNumber] = useState(1);
+    const [pageNumber, setPageNumber] = useState(initialPage);
+    const [pageError, setPageError] = useState(false);
+    const [saveError, setSaveError] = useState(restoreFailed);
+    const requestedPage = useRef(initialPage);
+    const userMoved = useRef(false);
+    const saving = useRef(Promise.resolve());
+    const savedPage = useRef(initialPage);
+    const viewport = useRef<HTMLElement>(null);
+    const onError = useCallback(() => setPageError(true), []);
+    const onReady = useCallback((page: number, total: number) => {
+        // Ignore late render callbacks and never overwrite a saved page on initial load.
+        if (page !== Math.min(requestedPage.current, total)) return;
+        requestedPage.current = page;
+        setNumPages(total);
+        setPageNumber(page);
+        if (!userMoved.current || savedPage.current === page || restoreFailed) return;
+        savedPage.current = page;
+        // Keep writes in order even when a user flips through several pages quickly.
+        saving.current = saving.current.then(async () => {
+            if (useChatStore.getState().userId !== userId || savedPage.current !== page) return;
+            try {
+                await progressAPI.update(bookId, page, total);
+                setSaveError(false);
+            } catch {
+                setSaveError(true);
+            }
+        });
+    }, [bookId, userId, restoreFailed]);
+
+    function turnTo(page: number) {
+        userMoved.current = true;
+        requestedPage.current = page;
+        setSelectionCoords(null);
+        setPageError(false);
+        setPageNumber(page);
+        viewport.current?.scrollTo(0, 0);
+    }
+
     const [scale, setScale] = useState(1.0);
 
     // AI Interaction State
@@ -57,64 +167,32 @@ export default function BookReaderPage() {
     const [isSpeaking, setIsSpeaking] = useState(false);
 
     // Refs
-    const recognitionRef = useRef<any>(null);
+    const recognitionRef = useRef<Recognition | null>(null);
+    const [canListen, setCanListen] = useState(false);
     const stopTypingRef = useRef<boolean>(false);
 
-    // Restore selectedBook on reload
     useEffect(() => {
-        const loadBook = async () => {
-            // Wait for auth to be ready
-            if (authLoading) return;
-
-            if (!selectedBook && params.id) {
-                try {
-                    // Fetch library to find the book
-                    // In a real app, use a specific getBook endpoint
-                    const data = await userAPI.getUserLibrary(userId);
-                    const books = data.books || [];
-                    const book = books.find((b: any) => b.id === params.id);
-                    if (book) {
-                        setSelectedBook(book);
-                    } else {
-                        console.error('Book not found in library');
-                    }
-                } catch (error) {
-                    console.error('Failed to load book details:', error);
-                }
-            }
+        const browser = window as Window & {
+            SpeechRecognition?: new () => Recognition;
+            webkitSpeechRecognition?: new () => Recognition;
         };
-        loadBook();
-    }, [selectedBook, params.id, userId, setSelectedBook, authLoading]);
-
-    // Track reading progress on page change
-    useEffect(() => {
-        if (selectedBook?.id && pageNumber && !authLoading) {
-            const timeout = setTimeout(() => {
-                progressAPI.update(selectedBook.id, pageNumber, numPages || undefined).catch(() => {});
-            }, 1000); // Debounce
-            return () => clearTimeout(timeout);
+        const Speech = browser.SpeechRecognition || browser.webkitSpeechRecognition;
+        if (Speech) {
+            const recognizer = new Speech();
+            recognitionRef.current = recognizer;
+            recognizer.onresult = event => askByVoice(event.results[0][0].transcript);
+            recognizer.onend = recognizer.onerror = () => setIsVoiceActive(false);
+            setCanListen(true);
         }
-    }, [pageNumber, selectedBook?.id, numPages, authLoading]);
-
-    // Initialize Speech Recognition
-    useEffect(() => {
-        if (typeof window !== 'undefined' && 'webkitSpeechRecognition' in window) {
-            const SpeechRecognition = (window as any).webkitSpeechRecognition;
-            recognitionRef.current = new SpeechRecognition();
-            recognitionRef.current.continuous = false;
-            recognitionRef.current.interimResults = false;
-
-            recognitionRef.current.onresult = (event: any) => {
-                const transcript = event.results[0][0].transcript;
-                handleAiQuery(transcript);
-                setIsVoiceActive(false);
-            };
-
-            recognitionRef.current.onerror = (event: any) => {
-                console.error('Speech recognition error', event.error);
-                setIsVoiceActive(false);
-            };
-        }
+        return () => {
+            const recognizer = recognitionRef.current;
+            if (recognizer) {
+                recognizer.onresult = recognizer.onend = recognizer.onerror = null;
+                recognizer.abort();
+            }
+            stopTypingRef.current = true;
+            window.speechSynthesis?.cancel();
+        };
     }, []);
 
     // Handle Text Selection
@@ -158,7 +236,7 @@ export default function BookReaderPage() {
             const response = await queryAPI.query({
                 query: fullQuery,
                 userId,
-                bookId: selectedBook?.id,
+                bookId,
                 k: 3
             });
 
@@ -178,6 +256,8 @@ export default function BookReaderPage() {
             setSelectionCoords(null); // Clear menu
         }
     };
+
+    const askByVoice = useEffectEvent((transcript: string) => void handleAiQuery(transcript));
 
     // Strip Markdown for cleaner speech
     const stripMarkdown = (text: string) => {
@@ -231,16 +311,9 @@ export default function BookReaderPage() {
         }
     };
 
-    if (authLoading) {
-        return (
-            <div className="h-screen bg-neutral-900 flex items-center justify-center text-indigo-400">
-                <Loader2 className="w-8 h-8 animate-spin" />
-            </div>
-        );
-    }
-
+    const Viewer = selectedBook.fileType === 'txt' || selectedBook.fileType === 'epub' ? TextViewer : PDFViewer;
     return (
-        <div className="h-screen bg-neutral-900 text-gray-100 flex flex-col overflow-hidden" onMouseUp={handleTextSelection}>
+        <div className="h-screen bg-neutral-900 text-gray-100 flex flex-col overflow-hidden">
 
             {/* Top Bar */}
             <header className="h-16 bg-neutral-900/80 backdrop-blur-md border-b border-white/10 flex items-center justify-between px-6 z-50 shrink-0">
@@ -256,6 +329,8 @@ export default function BookReaderPage() {
                 <div className="flex items-center gap-3">
                     <button
                         onClick={toggleVoice}
+                        disabled={!canListen}
+                        title={canListen ? 'Ask by voice' : 'Voice input is unavailable in this browser'}
                         className={`p-2.5 rounded-full transition-all ${isVoiceActive
                             ? 'bg-red-500/20 text-red-500 animate-pulse ring-2 ring-red-500/50'
                             : 'bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white'
@@ -265,7 +340,7 @@ export default function BookReaderPage() {
                     </button>
 
                     <button
-                        onClick={() => router.push(`/book/${selectedBook?.id}/modes`)}
+                        onClick={() => router.push(`/book/${bookId}/modes`)}
                         className="flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-medium bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/20 transition-colors"
                     >
                         <Compass className="w-4 h-4" />
@@ -296,17 +371,18 @@ export default function BookReaderPage() {
             {/* Main Content Area */}
             <div className="flex-1 flex overflow-hidden relative">
 
-                {/* PDF Viewer */}
-                <main className="flex-1 overflow-auto bg-neutral-900 scrollbar-thin scrollbar-thumb-white/10 flex justify-center p-8">
-                    <div className="relative shadow-2xl h-fit">
-                        <PDFViewer
-                            fileUrl={selectedBook ? `${process.env.NEXT_PUBLIC_API_URL}/book/${selectedBook.id}/file` : null}
-                            scale={scale}
-                            setScale={setScale}
-                            pageNumber={pageNumber}
-                            setPageNumber={setPageNumber}
-                            onNumPagesLoad={setNumPages}
-                        />
+                <main ref={viewport} onMouseUp={handleTextSelection}
+                    className="flex-1 overflow-auto bg-neutral-900 scrollbar-thin scrollbar-thumb-white/10 p-3 pb-28 sm:p-8 sm:pb-28">
+                    {saveError && <p role="alert" className="mb-3 text-center text-sm text-amber-300">
+                        {restoreFailed ? 'Could not restore progress. Saving is paused. Reload to retry.' : 'Could not save your place.'}
+                    </p>}
+                    <div className="relative mx-auto h-fit w-fit">
+                        {pageError ? (
+                            <ReaderFallback book={selectedBook} retry={() => setPageError(false)} />
+                        ) : (
+                            <Viewer bookId={bookId} scale={scale} pageNumber={pageNumber}
+                                onReady={onReady} onError={onError} />
+                        )}
                     </div>
                 </main>
 
@@ -394,8 +470,9 @@ export default function BookReaderPage() {
             {/* Bottom Navigation Overlay (Centered on Main Area Only) */}
             <div className={`fixed bottom-6 transition-all duration-300 z-30 ${isSidebarOpen ? 'left-[calc(50%-175px)]' : 'left-1/2'} -translate-x-1/2 px-4 py-2 bg-neutral-900/80 backdrop-blur-md border border-white/10 rounded-full flex items-center gap-6 shadow-xl`}>
                 <button
-                    disabled={pageNumber <= 1}
-                    onClick={() => setPageNumber(p => p - 1)}
+                    disabled={!numPages || pageNumber <= 1}
+                    aria-label="Previous page"
+                    onClick={() => turnTo(pageNumber - 1)}
                     className="p-2 hover:bg-white/10 rounded-full disabled:opacity-30 disabled:hover:bg-transparent"
                 >
                     <ChevronLeft className="w-5 h-5 text-white" />
@@ -406,8 +483,9 @@ export default function BookReaderPage() {
                 </span>
 
                 <button
-                    disabled={numPages ? pageNumber >= numPages : false}
-                    onClick={() => setPageNumber(p => p + 1)}
+                    disabled={!numPages || pageNumber >= numPages}
+                    aria-label="Next page"
+                    onClick={() => turnTo(pageNumber + 1)}
                     className="p-2 hover:bg-white/10 rounded-full disabled:opacity-30 disabled:hover:bg-transparent"
                 >
                     <ChevronRight className="w-5 h-5 text-white" />

@@ -22,6 +22,7 @@ export interface Book {
     title: string;
     author: string | null;
     language: string;
+    fileType?: string;
     totalPages: number | null;
     createdAt: string;
 }
@@ -84,6 +85,15 @@ interface ChatStore {
     setPersona: (persona: 'scholar' | 'friend' | 'quizzer') => void;
 }
 
+const emptySession = {
+    messages: [],
+    conversationId: null,
+    isLoading: false,
+    selectedCharacter: null,
+    activeMode: null,
+    readingProgress: null,
+};
+
 export const useChatStore = create<ChatStore>((set) => ({
     // Messages
     messages: [],
@@ -126,7 +136,9 @@ export const useChatStore = create<ChatStore>((set) => ({
 
     // Selected book
     selectedBook: null,
-    setSelectedBook: (book) => set({ selectedBook: book }),
+    setSelectedBook: (book) => set((state) => book && book.id === state.selectedBook?.id
+        ? { selectedBook: book }
+        : { ...emptySession, selectedBook: book }),
 
     // Experience mode
     activeMode: null,
@@ -146,7 +158,8 @@ export const useChatStore = create<ChatStore>((set) => ({
 
     // User
     userId: 'demo-user',
-    setUserId: (id) => set({ userId: id }),
+    setUserId: (id) => set((state) => state.userId === id ? state
+        : { ...emptySession, selectedBook: null, userId: id }),
 
     // Legacy persona
     persona: 'friend',

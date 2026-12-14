@@ -4,7 +4,7 @@
 
 Before you begin, make sure you have:
 
-- ✅ Node.js 20+ installed
+- ✅ Node.js 22.3+ installed
 - ✅ Docker and Docker Compose installed
 - ✅ Neon DB account created
 - ✅ Gemini API key (from Google AI Studio)
@@ -16,14 +16,7 @@ Before you begin, make sure you have:
 1. Go to [neon.tech](https://neon.tech) and create a free account
 2. Create a new project called "bookbuddy"
 3. Copy your connection string (it looks like: `postgresql://user:pass@host.neon.tech/dbname?sslmode=require`)
-4. Run the database schema:
-
-```bash
-# Set DATABASE_URL from your Neon connection details before running this.
-psql "$DATABASE_URL" -f backend/src/db/schema.sql
-```
-
-Or use the Neon SQL Editor in the web console and paste the contents of `backend/src/db/schema.sql`.
+4. Save it in the backend configuration below. Wait until dependencies are installed before running migrations.
 
 ### 2. Get Gemini API Key
 
@@ -33,40 +26,21 @@ Or use the Neon SQL Editor in the web console and paste the contents of `backend
 
 ### 3. Configure Environment Variables
 
-Create a `.env` file in the project root:
+For a fresh checkout, run these commands at the project root. Keep existing configurations if upgrading.
 
 ```bash
 cp env.example .env
+cp backend/.env.example backend/.env
 ```
 
-Edit `.env` and fill in your actual values:
+In the root `.env`, use `NEXT_PUBLIC_API_URL=http://localhost:3001/api`. In `backend/.env`, set:
 
-```env
-# Database (Neon DB)
-DATABASE_URL=postgresql://your-user:your-password@your-host.neon.tech/bookbuddy?sslmode=require
+- `DATABASE_URL` to your Neon connection string including TLS options.
+- `GEMINI_API_KEY` to your API key.
+- `JWT_SECRET` to a stable, random secret of at least 32 characters. Never expose it to the frontend.
+- For local development: `REDIS_URL=redis://localhost:6379`, `STORAGE_TYPE=local`, `FRONTEND_URL=http://localhost:3000` and `PORT=3001`.
 
-# Gemini AI
-GEMINI_API_KEY=AIzaSy...your-actual-key
-
-# JWT Secret (generate a random string)
-JWT_SECRET=your-super-secret-random-string-here
-
-# Redis (default is fine for local development)
-REDIS_URL=redis://localhost:6379
-
-# Storage (use 'local' for development)
-STORAGE_TYPE=local
-LOCAL_STORAGE_PATH=./uploads
-
-# Server
-PORT=3001
-NODE_ENV=development
-
-# Frontend URL
-FRONTEND_URL=http://localhost:3000
-```
-
-### 4. Install Dependencies
+### 4. Install Dependencies and Migrate
 
 ```bash
 # Install frontend dependencies
@@ -77,6 +51,14 @@ cd backend
 npm install
 cd ..
 ```
+
+Confirm that `DATABASE_URL` targets the right database. Back up existing data first, then run this from the project root for both fresh installs and upgrades:
+
+```bash
+npm --prefix backend run migrate
+```
+
+Do not run `schema.sql` alone. Check [migration notes](docs/DEPLOYMENT.md) if you see a schema or history error.
 
 ### 5. Start Docker Services
 
@@ -94,7 +76,6 @@ docker-compose ps
 
 You should see:
 - `redis` - Running on port 6379
-- `minio` - Running on ports 9000 and 9001 (optional)
 
 ### 6. Start the Application
 
@@ -127,25 +108,27 @@ You should see:
 ### 7. Test the Setup
 
 1. Open your browser to [http://localhost:3000](http://localhost:3000)
-2. Check backend health: [http://localhost:3001/health](http://localhost:3001/health)
+2. Check [process liveness](http://localhost:3001/health), then [readiness](http://localhost:3001/ready) for the migrated schema and Redis.
 
 ## Testing File Upload
 
-You can test the upload endpoint with curl:
+Sign in and upload a text-based PDF, TXT or EPUB in the browser. For curl, set `TOKEN` locally to the token returned by `POST /api/auth/login`. Do not share it.
 
 ```bash
 curl -X POST http://localhost:3001/api/upload \
   -F "file=@/path/to/your/book.pdf" \
-  -F "userId=test-user" \
+  -H "Authorization: Bearer $TOKEN" \
   -F "title=My Test Book" \
   -F "author=Test Author"
 ```
 
-Check ingestion status:
+Replace `JOB_ID_HERE` with `ingestionJobId` from the upload response. Use the same account:
 
 ```bash
-curl http://localhost:3001/api/ingest/status/JOB_ID_HERE
+curl -H "Authorization: Bearer $TOKEN" http://localhost:3001/api/ingest/status/JOB_ID_HERE
 ```
+
+Image-only PDFs require OCR before upload. If the queue is unavailable, check Redis before retrying.
 
 ## Troubleshooting
 
@@ -153,7 +136,7 @@ curl http://localhost:3001/api/ingest/status/JOB_ID_HERE
 
 - Make sure your Neon DB connection string is correct
 - Check that the database has the pgvector extension enabled
-- Verify the schema was created successfully
+- Re-run `npm --prefix backend run migrate` from the repository root; a completed database reports that it is up to date.
 
 ### Redis Connection Issues
 
@@ -187,7 +170,7 @@ Once everything is running:
 1. **Upload a book** - Try uploading a PDF, EPUB, or TXT file
 2. **Monitor ingestion** - Watch the backend console for ingestion progress
 3. **Check the database** - Verify chunks are being stored in Neon DB
-4. **Build the chat UI** - Continue with Milestone 2 (RAG & Chat Interface)
+4. **Verify chat** - Ask about an ingested book and check that citations refer to that book.
 
 ## Useful Commands
 

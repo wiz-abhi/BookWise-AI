@@ -1,6 +1,12 @@
 import { query } from '../db';
 import { generateEmbedding } from './embedding.service';
 
+// Shared library: keep legacy books without jobs, but never retrieve a partial index.
+const readyBook = `COALESCE((
+    SELECT status FROM ingestion_jobs WHERE book_id = b.id
+    ORDER BY created_at DESC, id DESC LIMIT 1
+), 'completed') = 'completed'`;
+
 export interface SearchResult {
     chunkId: string;
     bookId: string;
@@ -46,7 +52,7 @@ export async function searchSimilarChunks(
       1 - (c.embedding <=> $1::vector) as similarity
     FROM chunks c
     JOIN books b ON c.book_id = b.id
-    WHERE 1 - (c.embedding <=> $1::vector) >= $2
+    WHERE ${readyBook} AND 1 - (c.embedding <=> $1::vector) >= $2
   `;
 
     const params: any[] = [JSON.stringify(queryEmbedding), minSimilarity];
@@ -58,8 +64,8 @@ export async function searchSimilarChunks(
     }
 
     // Add page limit filter (for companion mode — no spoilers)
-    if (options.maxPage) {
-        sql += ` AND (c.page IS NULL OR c.page <= $${params.length + 1})`;
+    if (options.maxPage !== undefined) {
+        sql += ` AND c.page BETWEEN 1 AND $${params.length + 1}`;
         params.push(options.maxPage);
     }
 
@@ -112,7 +118,7 @@ export async function hybridSearch(
       1 - (c.embedding <=> $1::vector) as similarity
     FROM chunks c
     JOIN books b ON c.book_id = b.id
-    WHERE 1 - (c.embedding <=> $1::vector) >= $2
+    WHERE ${readyBook} AND 1 - (c.embedding <=> $1::vector) >= $2
   `;
 
     const params: any[] = [JSON.stringify(queryEmbedding), minSimilarity];
@@ -135,7 +141,7 @@ export async function hybridSearch(
     }
 
     if (maxPage !== undefined) {
-        sql += ` AND c.page <= $${paramIndex++}`;
+        sql += ` AND c.page BETWEEN 1 AND $${paramIndex++}`;
         params.push(maxPage);
     }
 
@@ -183,7 +189,7 @@ export function rerankResults(
                 [...queryWords].filter(w => textWords.has(w))
             );
             const union = new Set([...queryWords, ...textWords]);
-            const jaccardSimilarity = intersection.size / union.size;
+            const jaccardSimilarity = union.size ? intersection.size / union.size : 0;
 
             // Combine with vector similarity (weighted average)
             const combinedScore = result.similarity * 0.7 + jaccardSimilarity * 0.3;

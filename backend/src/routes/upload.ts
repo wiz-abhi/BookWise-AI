@@ -4,7 +4,6 @@ import { randomUUID } from 'crypto';
 import { deleteFile, uploadFile } from '../services/storage.service';
 import { query, transaction } from '../db';
 import { assertIngestionReady, enqueueIngestion, QUEUE_UNAVAILABLE } from '../services/ingestion.service';
-import { configuredEmbeddingModel } from '../services/embedding.service';
 import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
@@ -33,15 +32,6 @@ router.post('/', authenticateToken, (req, res, next) => {
         return res.status(400).json({ error: 'Unsupported file', message: 'Select a PDF, EPUB or TXT file.' });
     }
 
-    // Reject invalid model settings or known low-memory deployments before
-    // writing an orphaned file or a job that can never start.
-    let embeddingModel: ReturnType<typeof configuredEmbeddingModel>;
-    try {
-        embeddingModel = configuredEmbeddingModel();
-    } catch {
-        const message = 'Book indexing is unavailable. Please ask the administrator to check model settings.';
-        return res.status(503).json({ error: message, message });
-    }
     try {
         await assertIngestionReady();
     } catch {
@@ -61,9 +51,9 @@ router.post('/', authenticateToken, (req, res, next) => {
         let createdAt: Date | undefined;
         await transaction(async client => {
             const book = await client.query(
-                `INSERT INTO books (id, title, author, language, file_uri, file_type, file_size, uploaded_by, embedding_model)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING created_at`,
-                [bookId, title, author, language, fileUri, fileType, size, userId, embeddingModel]
+                `INSERT INTO books (id, title, author, language, file_uri, file_type, file_size, uploaded_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at`,
+                [bookId, title, author, language, fileUri, fileType, size, userId]
             );
             createdAt = book.rows[0].created_at;
             await client.query(
@@ -75,7 +65,7 @@ router.post('/', authenticateToken, (req, res, next) => {
         await enqueueIngestion({ jobId, bookId, fileUri, fileType });
         res.status(201).json({
             message: 'File uploaded successfully',
-            book: { id: bookId, title, author, createdAt, embeddingModel },
+            book: { id: bookId, title, author, createdAt },
             ingestionJobId: jobId,
         });
     } catch {
@@ -94,7 +84,6 @@ router.get('/status/:jobId', authenticateToken, async (req: Request, res: Respon
     try {
         const result = await query(
             `SELECT j.id, j.book_id, j.status, j.progress, j.total_chunks, j.error_message, j.created_at, j.updated_at,
-                    b.embedding_model,
                     (SELECT COUNT(*)::integer FROM ingestion_chunk_checkpoints WHERE job_id = j.id) AS checkpointed,
                     (j.status = 'failed' AND j.retryable AND j.id = (SELECT id FROM ingestion_jobs WHERE book_id = b.id
                                                      ORDER BY created_at DESC, id DESC LIMIT 1)) AS can_resume
@@ -111,7 +100,6 @@ router.get('/status/:jobId', authenticateToken, async (req: Request, res: Respon
             progress: job.progress,
             totalChunks: job.total_chunks,
             checkpointedChunks: job.checkpointed,
-            embeddingModel: job.embedding_model,
             canResume: job.can_resume,
             errorMessage: job.error_message,
             createdAt: job.created_at,

@@ -57,8 +57,7 @@ function ingestionFixture(buffer, fileType) {
         './parser.service': parser, './chunking.service': chunking,
         './character.service': { extractCharacters: async () => [] },
         './embedding.service': {
-            generateEmbeddingBatch: async (texts, model) => {
-                assert.equal(model, 'gemini-embedding-001');
+            generateEmbeddings: async texts => {
                 embedded.push(...texts);
                 return texts.map(() => Array(768).fill(0.1));
             }

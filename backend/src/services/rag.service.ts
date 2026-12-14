@@ -55,18 +55,15 @@ If the user asks something that requires book knowledge but you misclassified it
     }
 
     // Step 2: Retrieve relevant chunks (SEARCH Intent)
-    let partial = false;
     const searchResults = await searchAndRerank(query, {
-        onPartialSearch: () => { partial = true; },
         bookId,
         limit: k,
         minSimilarity: 0.3,
     });
 
-    const notice = partial ? "I could only search part of the library because one search service is offline.\n\n" : "";
     if (searchResults.length === 0) {
         return {
-            answerText: notice + "I couldn't find any relevant information in the searchable books to answer your question. Could you try rephrasing or asking about a different topic?",
+            answerText: "I couldn't find any relevant information in the uploaded books to answer your question. Could you try rephrasing or asking about a different topic?",
             citations: [],
             confidence: 0,
         };
@@ -95,7 +92,7 @@ If the user asks something that requires book knowledge but you misclassified it
 
     console.log(`✅ Generated response (confidence: ${response.confidence})`);
 
-    return partial ? { ...response, answerText: notice + response.answerText } : response;
+    return response;
 }
 
 /**

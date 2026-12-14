@@ -55,33 +55,26 @@ function epicPdf(total) {
         ' /Root 1 0 R >>\nstartxref\n' + body.length + '\n%%EOF\n');
 }
 
-const local = 'multilingual-e5-small';
-const legacy = 'gemini-embedding-001';
 const userId = randomUUID();
 const jobs = [];
 const files = new Map();
 const documents = [];
 const queries = [];
-let setting = local;
 let beforeBatch = () => {};
 const embeddings = {
-    configuredEmbeddingModel: () => setting,
-    // Deliberately synthetic: this tests indexing and search plumbing, NOT
-    // model accuracy or real-world tokenization/latency on a hosting plan.
-    countPassageTokens: async text => text.split(/\s+/).length + 5,
-    generateEmbeddingBatch: async (texts, model) => {
-        await beforeBatch(texts, model);
+    // Synthetic vectors test indexing and retrieval plumbing, not quality.
+    generateEmbeddings: async texts => {
+        await beforeBatch(texts);
         documents.push(...texts);
-        return texts.map(t => fixtureVector(t, model));
+        return texts.map(fixtureVector);
     },
-    generateEmbedding: async (text, model) => {
-        queries.push(model);
-        return fixtureVector(text, model);
+    generateEmbedding: async text => {
+        queries.push(text);
+        return fixtureVector(text);
     },
 };
-function fixtureVector(text, model) {
-    assert.ok([local, legacy].includes(model));
-    const row = Array(model === local ? 384 : 768).fill(0);
+function fixtureVector(text) {
+    const row = Array(768).fill(0);
     row[text.includes('amber-lantern') ? 0 : 1] = 1;
     return row;
 }
@@ -109,7 +102,7 @@ function worker() {
         './storage.service': storage, './embedding.service': embeddings,
         './parser.service': service('parser'), './chunking.service': service('chunking'),
         './character.service': { extractCharacters: async () => 0 },
-    });
+    }, { setTimeout: (fn, delay) => delay <= 500 ? queueMicrotask(fn) : 0, clearTimeout() {} });
 }
 const routes = {};
 const register = (path, ...handlers) => { routes[path] = handlers.at(-1); };
@@ -151,22 +144,20 @@ async function check() {
     await migrate({ query: async (q, params) => params ? db.query(q, params) : (await db.exec(q)).at(-1) });
     await db.query('INSERT INTO users (id,email,password_hash) VALUES ($1,$2,$3)', [userId, 'offline@example.test', 'fixture']);
     const epic = await upload(epicPdf(1000), 'river.pdf');
-    setting = legacy; // New default must not change an existing book's model.
-    beforeBatch = (texts, model) => {
-        assert.equal(model, local);
-        if (documents.length >= 496) throw new Error('Simulated interruption');
-        assert.ok(texts.length <= 8);
+    beforeBatch = texts => {
+        if (documents.length >= 495) throw new Error('Simulated interruption');
+        assert.ok(texts.length <= 5);
     };
     await assert.rejects(run(epic), /Simulated interruption/);
     const partial = await status(epic);
     assert.equal(partial.status, 'failed');
-    assert.equal(partial.checkpointedChunks, 496);
+    assert.equal(partial.checkpointedChunks, 495);
     assert.equal(partial.totalChunks, 1000);
     assert.equal(partial.canResume, true);
     assert.equal(await count(epic), 0);
     assert.deepEqual(await search.searchSimilarChunks('river', { bookId: epic.bookId }), []);
     assert.deepEqual(queries, []);
-    console.log('PASS 1,000-page PDF parsed; interrupted at 496 rows; partial results remain hidden');
+    console.log('PASS 1,000-page PDF parsed; interrupted at 495 rows; partial results remain hidden');
     beforeBatch = () => {};
     const stranger = { ...epic, owner: randomUUID() };
     assert.equal((await route('/status/:jobId', stranger)).code, 404);
@@ -189,40 +180,32 @@ async function check() {
     assert.equal(completed.status, 'completed');
     assert.equal(completed.checkpointedChunks, 0);
     assert.equal(await count(epic), 1000);
-    assert.equal((await sql('SELECT count(*)::int n FROM chunks WHERE embedding_local IS NOT NULL AND embedding IS NULL'))[0].n, 1000);
+    assert.equal((await sql('SELECT count(*)::int n FROM chunks WHERE embedding IS NOT NULL AND embedding_local IS NULL'))[0].n, 1000);
     assert.equal((await route('/resume/:jobId', epic)).code, 409);
     await run(retry);
     assert.equal(documents.length, 1000);
-    console.log('PASS resumed with 504 remaining passages; published 1,000 unique local rows and cleaned staging');
+    console.log('PASS resumed with 505 remaining passages; published 1,000 unique Gemini rows and cleaned staging');
     const q = 'amber-lantern';
     const found = await search.searchAndRerank(q, { bookId: epic.bookId, limit: 1 });
     assert.equal(found[0]?.page, 1000);
     assert.match(found[0].text, /amber-lantern/);
     assert.deepEqual(await search.hybridSearch(q, { bookId: epic.bookId, maxPage: 999 }), []);
-    assert.deepEqual(queries, [local, local]);
+    assert.deepEqual(queries, [q, q]);
     console.log('PASS final page retrieval and page-999 spoiler guard with deterministic vectors');
 
     const old = await upload(Buffer.from('amber-lantern'), 'legacy.txt');
     await run(old);
     assert.equal((await search.searchSimilarChunks(q, { bookId: old.bookId }))[0]?.bookId, old.bookId);
-    assert.equal(queries.at(-1), legacy);
-    const mixed = await search.searchAndRerank(q, { limit: 4 });
-    assert.deepEqual(new Set(mixed.map(c => c.bookId)), new Set([old.bookId, epic.bookId]));
-    assert.deepEqual(new Set(queries.slice(-2)), new Set([local, legacy]));
-    console.log('PASS 768/384-dimension search isolation and mixed-library retrieval');
-
-    const workingEncoder = embeddings.generateEmbedding;
-    embeddings.generateEmbedding = async (text, model) => {
-        if (model === legacy) throw new Error('Legacy provider unavailable');
-        return workingEncoder(text, model);
-    };
-    let partialSearch = 0;
-    const partialMatches = await search.searchAndRerank(q, { onPartialSearch: () => partialSearch++ });
-    assert.equal(partialSearch, 1);
-    assert.deepEqual(partialMatches.map(c => c.bookId), [epic.bookId]);
-    await assert.rejects(search.searchSimilarChunks(q, { bookId: old.bookId }), /unavailable/i);
-    embeddings.generateEmbedding = workingEncoder;
-    console.log('PASS a global partial search is flagged; a scoped query never silently switches models');
+    assert.deepEqual(new Set((await search.searchAndRerank(q, { limit: 4 })).map(c => c.bookId)), new Set([old.bookId, epic.bookId]));
+    // A prior staging trial may have created an experimental index.
+    // Leaving its rows alone must not make them queryable with Gemini.
+    await sql("UPDATE books SET embedding_model='multilingual-e5-small' WHERE id=$1", [old.bookId]);
+    const priorCalls = queries.length;
+    assert.deepEqual(await search.searchSimilarChunks(q, { bookId: old.bookId }), []);
+    assert.equal(queries.length, priorCalls);
+    assert.deepEqual((await search.searchAndRerank(q, { limit: 4 })).map(c => c.bookId), [epic.bookId]);
+    assert.equal(await count(old), 1);
+    console.log('PASS original Gemini books remain searchable and experimental indexes are excluded without deleting data');
 
     const limited = await upload(Buffer.from('word '.repeat(2000)), 'quota.txt');
     let batches = 0;
@@ -243,7 +226,6 @@ async function check() {
     assert.equal((await route('/resume/:jobId', empty)).code, 409);
     console.log('PASS a textless file cannot enter an endless retry cycle');
 
-    setting = local;
     const contested = await upload(Buffer.from('ओस की बूंद'), 'fence.txt');
     let release;
     const paused = new Promise(resolve => { release = resolve; });

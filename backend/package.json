@@ -22,7 +22,6 @@
         "@aws-sdk/client-s3": "^3.1045.0",
         "@aws-sdk/s3-request-presigner": "^3.1045.0",
         "@google/genai": "^2.4.0",
-        "@huggingface/transformers": "3.8.1",
         "@types/multer": "^2.0.0",
         "bcrypt": "^5.1.1",
         "bull": "^4.12.0",

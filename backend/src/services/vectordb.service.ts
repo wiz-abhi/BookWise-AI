@@ -1,5 +1,5 @@
 import { query } from '../db';
-import { generateEmbedding, type EmbeddingModel } from './embedding.service';
+import { generateEmbedding } from './embedding.service';
 
 // Shared library: keep legacy books without jobs, but never retrieve a partial index.
 const readyBook = `COALESCE((
@@ -24,46 +24,34 @@ export interface SearchOptions {
     limit?: number;
     minSimilarity?: number;
     maxPage?: number; // For companion mode — only search chunks up to this page
-    onPartialSearch?: () => void;
 }
 
 type Filters = SearchOptions & { author?: string; minPage?: number };
 
-// The deployment default is for new uploads only. Trust the persisted model,
-// never a client-provided name, a vector's width or an arbitrary SQL identifier.
-async function availableModels(options: Filters): Promise<EmbeddingModel[]> {
+// Deliberately exclude indexes built by an experimental provider. Preserve
+// the old rows for rollback without comparing them in Gemini's vector space.
+const readyGeminiBook = `b.embedding_model = 'gemini-embedding-001' AND ${readyBook}`;
+
+async function hasReadyBook(options: Filters): Promise<boolean> {
     const params: string[] = [];
-    let sql = `SELECT DISTINCT b.embedding_model FROM books b WHERE ${readyBook}`;
+    let sql = `SELECT 1 FROM books b WHERE ${readyGeminiBook}`;
     if (options.bookId) sql += ` AND b.id = $${params.push(options.bookId)}`;
     if (options.author) sql += ` AND b.author ILIKE $${params.push('%' + options.author + '%')}`;
-    const { rows } = await query(sql + ' ORDER BY b.embedding_model', params);
-    return rows.map(({ embedding_model: model }) => {
-        if (model !== 'gemini-embedding-001' && model !== 'multilingual-e5-small') {
-            throw new Error('Unavailable book embedding model.');
-        }
-        return model;
-    });
+    return (await query(sql + ' LIMIT 1', params)).rows.length > 0;
 }
 
-async function searchModel(
-    model: EmbeddingModel, vector: number[], options: Filters, limit: number
-): Promise<SearchResult[]> {
+async function searchGemini(vector: number[], options: Filters, limit: number): Promise<SearchResult[]> {
     const { bookId, author, minPage, maxPage, minSimilarity = 0.5 } = options;
-    const local = model === 'multilingual-e5-small';
-    if (vector.length !== (local ? 384 : 768) || !vector.every(Number.isFinite)) {
+    if (vector.length !== 768 || !vector.every(Number.isFinite)) {
         throw new Error('Unexpected query embedding.');
     }
-    const column = local ? 'c.embedding_local' : 'c.embedding';
-    const distance = `(${column} <=> $1::vector)`;
-    // Similarity floors are candidate filters, not probabilities. Never rank
-    // a Gemini result against an E5 result by their raw similarity values.
+    const distance = '(c.embedding <=> $1::vector)';
     let sql = `
         SELECT c.id AS chunk_id, c.book_id, b.title AS book_title, b.author,
                c.page, c.chapter, c.text, c.metadata, 1 - ${distance} AS similarity
         FROM chunks c JOIN books b ON c.book_id = b.id
-        WHERE b.embedding_model = $3 AND ${column} IS NOT NULL
-          AND ${readyBook} AND 1 - ${distance} >= $2`;
-    const params: Array<string | number> = [JSON.stringify(vector), minSimilarity, model];
+        WHERE c.embedding IS NOT NULL AND ${readyGeminiBook} AND 1 - ${distance} >= $2`;
+    const params: Array<string | number> = [JSON.stringify(vector), minSimilarity];
     if (bookId) sql += ` AND c.book_id = $${params.push(bookId)}`;
     if (author) sql += ` AND b.author ILIKE $${params.push('%' + author + '%')}`;
     if (minPage !== undefined) sql += ` AND c.page >= $${params.push(minPage)}`;
@@ -88,39 +76,12 @@ async function searchModel(
     }));
 }
 
-// Search each model's separate index using its own query encoder. For global
-// requests only, one offline encoder can degrade coverage without losing the
-// other library. SQL failures and invalid vectors always propagate.
-async function search(
-    queryText: string, options: Filters, rerank: boolean
-): Promise<SearchResult[]> {
-    const models = await availableModels(options);
-    if (!models.length) return [];
+async function search(queryText: string, options: Filters, rerank: boolean): Promise<SearchResult[]> {
+    if (!await hasReadyBook(options)) return [];
     const limit = options.limit ?? 10;
-    const vectors = await Promise.allSettled(models.map(async model => generateEmbedding(queryText, model)));
-    const ready: Array<Promise<SearchResult[]>> = [];
-    for (const [i, result] of vectors.entries()) {
-        if (result.status === 'fulfilled') {
-            ready.push(searchModel(models[i], result.value, options, rerank ? limit * 2 : limit));
-        }
-    }
-    if (!ready.length) throw new Error('Book search is temporarily unavailable.');
-    if (ready.length < models.length) options.onPartialSearch?.();
-    const lists = (await Promise.all(ready)).map(rows => rerank ? rerankResults(rows, queryText) : rows);
-    if (lists.length === 1) return lists[0].slice(0, limit);
-
-    // Books are disjoint by model. Fuse by within-list rank, breaking ties
-    // by query-term overlap, not incomparable cosine scores. A limit of one
-    // should not always favor the alphabetically first encoder.
-    const words = terms(queryText);
-    const merged: SearchResult[] = [];
-    for (let rank = 0; rank < limit && merged.length < limit; rank++) {
-        const tied = lists.flatMap(rows => rows[rank] ? [rows[rank]] : []);
-        if (!tied.length) break;
-        tied.sort((a, b) => overlap(words, b.text) - overlap(words, a.text));
-        merged.push(...tied.slice(0, limit - merged.length));
-    }
-    return merged;
+    const vector = await generateEmbedding(queryText);
+    const rows = await searchGemini(vector, options, rerank ? limit * 2 : limit);
+    return (rerank ? rerankResults(rows, queryText) : rows).slice(0, limit);
 }
 
 export function searchSimilarChunks(queryText: string, options: SearchOptions = {}) {

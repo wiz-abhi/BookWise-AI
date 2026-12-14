@@ -3,8 +3,8 @@ import type { PoolClient } from 'pg';
 import Queue from 'bull';
 import { downloadFile } from './storage.service';
 import { parseDocument } from './parser.service';
-import { chunkDocument, chunkForEmbedding } from './chunking.service';
-import { countPassageTokens, generateEmbeddingBatch, type EmbeddingModel } from './embedding.service';
+import { chunkDocument } from './chunking.service';
+import { generateEmbeddings } from './embedding.service';
 import { query, transaction } from '../db';
 import { extractCharacters } from './character.service';
 
@@ -42,7 +42,7 @@ export async function assertIngestionReady(): Promise<void> {
 }
 
 // Operators can slow down five-request Gemini batches without changing
-// pacing for local embeddings. This is a per-worker delay, not a quota API.
+// pacing. This is a per-worker delay, not a quota API.
 export function geminiBatchDelayMs(raw = process.env.BOOKWISE_GEMINI_BATCH_DELAY_MS): number {
     const value = Number(raw);
     return raw && /^\d+$/.test(raw) && Number.isInteger(value) && value >= 500 && value <= 60_000
@@ -80,13 +80,13 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
     let claimed = false;
     let message = 'Could not read the uploaded file.';
 
-    async function lockRun(client: PoolClient, model: EmbeddingModel) {
+    async function lockRun(client: PoolClient) {
         const current = await client.query(
             `SELECT j.checkpoint_key FROM ingestion_jobs j JOIN books b ON b.id = j.book_id
-             WHERE j.id = $1 AND j.run_id = $2 AND j.status = 'processing' AND b.embedding_model = $3
+             WHERE j.id = $1 AND j.run_id = $2 AND j.status = 'processing' AND b.embedding_model = 'gemini-embedding-001'
                AND j.id = (SELECT id FROM ingestion_jobs WHERE book_id = j.book_id
                            ORDER BY created_at DESC, id DESC LIMIT 1)
-             FOR UPDATE OF j, b`, [jobId, runId, model]
+             FOR UPDATE OF j, b`, [jobId, runId]
         );
         if (!current.rowCount) throw new Error('Job is no longer active');
         return current.rows[0];
@@ -115,9 +115,12 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
         claimed = true;
         // Use DB metadata, never the worker's current env or a queue-supplied URI.
         const book = claim.rows[0];
-        const model: EmbeddingModel = book.embedding_model;
-        const local = model === 'multilingual-e5-small';
-        if (!local && model !== 'gemini-embedding-001') throw new Error('Unsupported embedding model');
+        const model = 'gemini-embedding-001';
+        if (book.embedding_model !== model) {
+            retryable = false;
+            message = 'This book uses a retired index. Upload the original file again to build a searchable index.';
+            throw new Error(message);
+        }
         const buffer = await downloadFile(book.file_uri);
         await progress(10);
         const doc = await parseDocument(buffer, book.file_type).catch(error => {
@@ -128,7 +131,7 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
         });
         await progress(30);
         message = 'Could not prepare the book for indexing. Please try again later.';
-        const chunks = local ? await chunkForEmbedding(doc.pages, countPassageTokens) : chunkDocument(doc.pages);
+        const chunks = chunkDocument(doc.pages);
         if (!chunks.length) {
             retryable = false;
             message = 'No searchable text was found in this book.';
@@ -144,12 +147,12 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
         let offset = 0;
         const progressAt = (n: number) => 50 + Math.floor(n / chunks.length * 40);
         await transaction(async client => {
-            const run = await lockRun(client, model);
+            const run = await lockRun(client);
             if (run.checkpoint_key === checkpointKey) {
                 const existing = await client.query(
                     `SELECT count(*)::int AS count, min(chunk_index) AS first, max(chunk_index) AS last,
-                            bool_and(CASE WHEN $2 THEN embedding_local IS NOT NULL ELSE embedding IS NOT NULL END) AS valid
-                     FROM ingestion_chunk_checkpoints WHERE job_id = $1`, [jobId, local]
+                            bool_and(embedding IS NOT NULL) AS valid
+                     FROM ingestion_chunk_checkpoints WHERE job_id = $1`, [jobId]
                 );
                 const { count, first, last, valid } = existing.rows[0];
                 if (valid && first === 0 && last === count - 1 && count <= chunks.length) offset = count;
@@ -161,20 +164,20 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
             );
         });
 
-        const batchSize = local ? 8 : 5;
-        const delayMs = local ? 0 : geminiBatchDelayMs();
+        const batchSize = 5;
+        const delayMs = geminiBatchDelayMs();
         // A fixed backoff, not an estimate of the API project's quota.
         // The runtime bounds Gemini 429 retries; failed runs are never auto-looped.
         for (let i = offset; i < chunks.length; i += batchSize) {
             if (delayMs && i > offset) await new Promise(resolve => setTimeout(resolve, delayMs));
             message = 'Could not generate the book index. Please try again later.';
             const batch = chunks.slice(i, i + batchSize);
-            const vectors = await generateEmbeddingBatch(batch.map(c => c.text), model).catch(error => {
+            const vectors = await generateEmbeddings(batch.map(c => c.text)).catch(error => {
                 if (error.message?.startsWith('Embedding quota')) message = error.message;
                 throw error;
             });
             if (vectors.length !== batch.length || vectors.some(v =>
-                v.length !== (local ? 384 : 768) || !v.every(Number.isFinite))) {
+                v.length !== 768 || !v.every(Number.isFinite))) {
                 throw new Error('Invalid embedding batch');
             }
             message = 'Could not save indexing progress. Please try again later.';
@@ -183,16 +186,14 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
                 body: chunk.text, vector_data: JSON.stringify(vectors[n]), metadata: chunk.metadata || {},
             }));
             await transaction(async client => {
-                await lockRun(client, model);
+                await lockRun(client);
                 await client.query(
                     `INSERT INTO ingestion_chunk_checkpoints
-                        (job_id, chapter, page, chunk_index, text, embedding, embedding_local, metadata)
-                     SELECT $1, chapter, page, chunk_index, body,
-                           CASE WHEN NOT $3::boolean THEN vector_data::vector END,
-                           CASE WHEN $3::boolean THEN vector_data::vector END, metadata
+                        (job_id, chapter, page, chunk_index, text, embedding, metadata)
+                     SELECT $1, chapter, page, chunk_index, body, vector_data::vector, metadata
                      FROM jsonb_to_recordset($2::jsonb) AS r(
                          chapter text, page integer, chunk_index integer, body text, vector_data text, metadata jsonb
-                     )`, [jobId, JSON.stringify(rows), local]
+                     )`, [jobId, JSON.stringify(rows)]
                 );
                 await client.query(
                     'UPDATE ingestion_jobs SET progress = $2, updated_at = NOW() WHERE id = $1',
@@ -205,7 +206,7 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
         // again in the worker. Retain checkpoints until the job is marked ready.
         message = 'Could not save the book index. Please try again later.';
         await transaction(async client => {
-            await lockRun(client, model);
+            await lockRun(client);
             await client.query(
                 `UPDATE books SET title = COALESCE(NULLIF(title, ''), $1), author = COALESCE(author, $2),
                     total_pages = $3, chapters = $4 WHERE id = $5`,
@@ -214,12 +215,12 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
             );
             await client.query('DELETE FROM chunks WHERE book_id = $1', [bookId]);
             const published = await client.query(
-                `INSERT INTO chunks (book_id, chapter, page, chunk_index, text, embedding, embedding_local, metadata)
-                 SELECT $1, left(chapter, 255), page, chunk_index, text, embedding, embedding_local, metadata
+                `INSERT INTO chunks (book_id, chapter, page, chunk_index, text, embedding, metadata)
+                 SELECT $1, left(chapter, 255), page, chunk_index, text, embedding, metadata
                  FROM ingestion_chunk_checkpoints
                  WHERE job_id = $2 AND chunk_index >= 0 AND chunk_index < $3
-                   AND (CASE WHEN $4::boolean THEN embedding_local IS NOT NULL ELSE embedding IS NOT NULL END)
-                 ORDER BY chunk_index`, [bookId, jobId, chunks.length, local]
+                   AND embedding IS NOT NULL
+                 ORDER BY chunk_index`, [bookId, jobId, chunks.length]
             );
             if (published.rowCount !== chunks.length) throw new Error('Incomplete staged index');
             await client.query(
@@ -233,7 +234,7 @@ export async function processIngestion(data: IngestionJob, runId = randomUUID())
             console.warn('Character extraction did not finish for job', jobId);
         }
         await transaction(async client => {
-            await lockRun(client, model);
+            await lockRun(client);
             await client.query('DELETE FROM ingestion_chunk_checkpoints WHERE job_id = $1', [jobId]);
             await client.query(
                 `UPDATE ingestion_jobs SET status = 'completed', progress = 100, run_id = NULL, updated_at = NOW()

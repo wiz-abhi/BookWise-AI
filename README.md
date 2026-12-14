@@ -24,7 +24,7 @@ A production-ready RAG-based web application that allows users to upload books a
 - **Node.js/TypeScript** with Express
 - **Neon DB** (Serverless PostgreSQL with pgvector)
 - **Gemini** for chat and character analysis
-- **Gemini embeddings** (existing books) or **multilingual E5-small** embeddings on the backend CPU for new uploads
+- **Gemini embeddings** with resumable, rate-paced indexing
 - **Bull** for job queue (Redis)
 
 ### Storage
@@ -73,7 +73,7 @@ Use a dedicated PostgreSQL database with pgvector available, for example a [Neon
 npm --prefix backend run migrate
 ```
 
-Use the same command for new and existing installations. See [local embeddings and large-book indexing](docs/LOCAL_EMBEDDINGS.md) before enabling local embeddings. Running `schema.sql` alone omits character and reading-progress support. The migration runner converts legacy conversation IDs in place and records applied versions. See [migration and release notes](docs/DEPLOYMENT.md) for verification and recovery.
+Use the same command for new and existing installations. See [large-book indexing](docs/BOOK_INDEXING.md) for progress recovery and quota guidance. Running `schema.sql` alone omits character and reading-progress support. The migration runner converts legacy conversation IDs in place and records applied versions. See [migration and release notes](docs/DEPLOYMENT.md) for verification and recovery.
 
 ### 4. Start Docker Services
 

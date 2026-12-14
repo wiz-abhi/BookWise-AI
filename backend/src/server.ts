@@ -49,11 +49,6 @@ function checkReadiness(): Promise<void> {
                             WHERE table_schema = 'public' AND table_name = 'books'
                               AND column_name = 'embedding_model'
                        )
-                       AND EXISTS (
-                           SELECT 1 FROM information_schema.columns
-                            WHERE table_schema = 'public' AND table_name = 'chunks'
-                              AND column_name = 'embedding_local'
-                       )
                        AND (SELECT count(*) FROM information_schema.columns
                              WHERE table_schema = 'public' AND table_name = 'ingestion_jobs'
                                AND column_name IN ('run_id', 'attempt', 'checkpoint_key', 'retryable')) = 4 AS schema_ready`,

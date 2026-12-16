@@ -72,7 +72,9 @@ export interface IngestionStatus {
     bookId: string;
     status: 'pending' | 'processing' | 'completed' | 'failed';
     progress: number;
-    totalChunks: number;
+    totalChunks: number | null;
+    checkpointedChunks?: number;
+    canResume?: boolean;
     errorMessage: string | null;
     createdAt: string;
     updatedAt: string;
@@ -98,7 +100,7 @@ export const queryAPI = {
 
 // Upload API
 export const uploadAPI = {
-    async uploadBook(file: File, metadata: { userId: string; title?: string; author?: string }): Promise<UploadResponse> {
+    async uploadBook(file: File, metadata: { userId: string; title?: string; author?: string }, signal?: AbortSignal): Promise<UploadResponse> {
         const formData = new FormData();
         formData.append('file', file);
         formData.append('userId', metadata.userId);
@@ -106,11 +108,22 @@ export const uploadAPI = {
         if (metadata.author) formData.append('author', metadata.author);
 
         const response = await api.post('/upload', formData, {
+            signal,
             headers: {
                 'Content-Type': 'multipart/form-data',
             },
         });
         return response.data;
+    },
+
+    async resumeIndexing(jobId: string, bookId: string, signal?: AbortSignal): Promise<string> {
+        const { data } = await api.post<{ ingestionJobId: string; book: { id: string } }>(
+            `/upload/resume/${encodeURIComponent(jobId)}`, undefined, { timeout: 20_000, signal }
+        );
+        if (data?.book?.id !== bookId || typeof data.ingestionJobId !== 'string' || !data.ingestionJobId) {
+            throw new Error('Unexpected resume response');
+        }
+        return data.ingestionJobId;
     },
 
     async getIngestionStatus(jobId: string): Promise<IngestionStatus> {
@@ -127,7 +140,7 @@ export const userAPI = {
         quoteText?: string;
         page?: number;
         memoryType: 'quote' | 'preference' | 'goal' | 'note';
-        metadata?: Record<string, any>;
+        metadata?: Record<string, unknown>;
     }) {
         const response = await api.post('/user/memory', data);
         return response.data;

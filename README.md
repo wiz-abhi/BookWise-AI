@@ -32,6 +32,9 @@ the perspective of the person who sent the letter.
 
 ## Features
 
+- **Resumable indexing.** Track saved passages from your library. If processing
+  fails and the job can be retried, choose **Check indexing → Resume indexing**
+  to reuse completed batches without uploading the book again.
 - **Companion.** Ask about events up to your current page and review the
   passages retrieved for your question.
 - **Character Voice.** Talk to a character in the story. Each character has a
@@ -114,6 +117,7 @@ The reader displays EPUB chapters as plain text and divides TXT files into
 | Topic | Guide |
 | --- | --- |
 | Configuration | [Frontend](env.example) and [backend](backend/.env.example) |
+| Large books, retries and Gemini rate limits | [Indexing guide](docs/BOOK_INDEXING.md) |
 | Authentication and endpoints | [API reference](docs/API.md) |
 | Database upgrades and releases | [Deployment guide](docs/DEPLOYMENT.md) |
 | Reader checks and known limits | [Stability notes](docs/STABILITY.md) |

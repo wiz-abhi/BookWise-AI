@@ -26,56 +26,44 @@ export interface SearchOptions {
     maxPage?: number; // For companion mode — only search chunks up to this page
 }
 
-/**
- * Search for similar chunks using vector similarity
- */
-export async function searchSimilarChunks(
-    queryText: string,
-    options: SearchOptions = {}
-): Promise<SearchResult[]> {
-    const { bookId, limit = 10, minSimilarity = 0.5 } = options;
+type Filters = SearchOptions & { author?: string; minPage?: number };
 
-    // Generate embedding for the query
-    const queryEmbedding = await generateEmbedding(queryText);
+// Deliberately exclude indexes built by an experimental provider. Preserve
+// the old rows for rollback without comparing them in Gemini's vector space.
+const readyGeminiBook = `b.embedding_model = 'gemini-embedding-001' AND ${readyBook}`;
 
-    // Build SQL query with optional book filter
+async function hasReadyBook(options: Filters): Promise<boolean> {
+    const params: string[] = [];
+    let sql = `SELECT 1 FROM books b WHERE ${readyGeminiBook}`;
+    if (options.bookId) sql += ` AND b.id = $${params.push(options.bookId)}`;
+    if (options.author) sql += ` AND b.author ILIKE $${params.push('%' + options.author + '%')}`;
+    return (await query(sql + ' LIMIT 1', params)).rows.length > 0;
+}
+
+async function searchGemini(vector: number[], options: Filters, limit: number): Promise<SearchResult[]> {
+    const { bookId, author, minPage, maxPage, minSimilarity = 0.5 } = options;
+    if (vector.length !== 768 || !vector.every(Number.isFinite)) {
+        throw new Error('Unexpected query embedding.');
+    }
+    const distance = '(c.embedding <=> $1::vector)';
     let sql = `
-    SELECT 
-      c.id as chunk_id,
-      c.book_id,
-      b.title as book_title,
-      b.author,
-      c.page,
-      c.chapter,
-      c.text,
-      c.metadata,
-      1 - (c.embedding <=> $1::vector) as similarity
-    FROM chunks c
-    JOIN books b ON c.book_id = b.id
-    WHERE ${readyBook} AND 1 - (c.embedding <=> $1::vector) >= $2
-  `;
+        SELECT c.id AS chunk_id, c.book_id, b.title AS book_title, b.author,
+               c.page, c.chapter, c.text, c.metadata, 1 - ${distance} AS similarity
+        FROM chunks c JOIN books b ON c.book_id = b.id
+        WHERE c.embedding IS NOT NULL AND ${readyGeminiBook} AND 1 - ${distance} >= $2`;
+    const params: Array<string | number> = [JSON.stringify(vector), minSimilarity];
+    if (bookId) sql += ` AND c.book_id = $${params.push(bookId)}`;
+    if (author) sql += ` AND b.author ILIKE $${params.push('%' + author + '%')}`;
+    if (minPage !== undefined) sql += ` AND c.page >= $${params.push(minPage)}`;
+    if (maxPage !== undefined) sql += ` AND c.page BETWEEN 1 AND $${params.push(maxPage)}`;
 
-    const params: any[] = [JSON.stringify(queryEmbedding), minSimilarity];
-
-    // Add book filter if specified
-    if (bookId) {
-        sql += ` AND c.book_id = $${params.length + 1}`;
-        params.push(bookId);
-    }
-
-    // Add page limit filter (for companion mode — no spoilers)
-    if (options.maxPage !== undefined) {
-        sql += ` AND c.page BETWEEN 1 AND $${params.length + 1}`;
-        params.push(options.maxPage);
-    }
-
-    // Order by similarity and limit results
-    sql += ` ORDER BY c.embedding <=> $1::vector LIMIT $${params.length + 1}`;
-    params.push(limit);
-
-    const result = await query(sql, params);
-
-    return result.rows.map((row) => ({
+    // Exact, deterministic distance sorting over eligible rows for scoped
+    // searches. A global ANN scan with post-filtering can miss an entire book.
+    const scoped = !!bookId || !!author || minPage !== undefined || maxPage !== undefined;
+    const ordering = scoped ? 'similarity DESC, c.chunk_index, c.id' : distance;
+    sql += ` ORDER BY ${ordering} LIMIT $${params.push(limit)}`;
+    const { rows } = await query(sql, params);
+    return rows.map(row => ({
         chunkId: row.chunk_id,
         bookId: row.book_id,
         bookTitle: row.book_title,
@@ -83,141 +71,50 @@ export async function searchSimilarChunks(
         page: row.page,
         chapter: row.chapter,
         text: row.text,
-        similarity: parseFloat(row.similarity),
+        similarity: Number(row.similarity),
         metadata: row.metadata || {},
     }));
 }
 
-/**
- * Hybrid search: combine metadata filtering with vector search
- */
-export async function hybridSearch(
-    queryText: string,
-    options: SearchOptions & {
-        author?: string;
-        minPage?: number;
-        maxPage?: number;
-    } = {}
-): Promise<SearchResult[]> {
-    const { bookId, author, minPage, maxPage, limit = 10, minSimilarity = 0.5 } = options;
-
-    // Generate embedding for the query
-    const queryEmbedding = await generateEmbedding(queryText);
-
-    // Build SQL with metadata filters
-    let sql = `
-    SELECT 
-      c.id as chunk_id,
-      c.book_id,
-      b.title as book_title,
-      b.author,
-      c.page,
-      c.chapter,
-      c.text,
-      c.metadata,
-      1 - (c.embedding <=> $1::vector) as similarity
-    FROM chunks c
-    JOIN books b ON c.book_id = b.id
-    WHERE ${readyBook} AND 1 - (c.embedding <=> $1::vector) >= $2
-  `;
-
-    const params: any[] = [JSON.stringify(queryEmbedding), minSimilarity];
-    let paramIndex = 3;
-
-    // Add metadata filters
-    if (bookId) {
-        sql += ` AND c.book_id = $${paramIndex++}`;
-        params.push(bookId);
-    }
-
-    if (author) {
-        sql += ` AND b.author ILIKE $${paramIndex++}`;
-        params.push(`%${author}%`);
-    }
-
-    if (minPage !== undefined) {
-        sql += ` AND c.page >= $${paramIndex++}`;
-        params.push(minPage);
-    }
-
-    if (maxPage !== undefined) {
-        sql += ` AND c.page BETWEEN 1 AND $${paramIndex++}`;
-        params.push(maxPage);
-    }
-
-    // Order by similarity
-    sql += ` ORDER BY c.embedding <=> $1::vector LIMIT $${paramIndex}`;
-    params.push(limit);
-
-    const result = await query(sql, params);
-
-    return result.rows.map((row) => ({
-        chunkId: row.chunk_id,
-        bookId: row.book_id,
-        bookTitle: row.book_title,
-        author: row.author,
-        page: row.page,
-        chapter: row.chapter,
-        text: row.text,
-        similarity: parseFloat(row.similarity),
-        metadata: row.metadata || {},
-    }));
+async function search(queryText: string, options: Filters, rerank: boolean): Promise<SearchResult[]> {
+    if (!await hasReadyBook(options)) return [];
+    const limit = options.limit ?? 10;
+    const vector = await generateEmbedding(queryText);
+    const rows = await searchGemini(vector, options, rerank ? limit * 2 : limit);
+    return (rerank ? rerankResults(rows, queryText) : rows).slice(0, limit);
 }
 
-/**
- * Rerank search results using cosine similarity
- */
-export function rerankResults(
-    results: SearchResult[],
-    queryText: string
-): SearchResult[] {
-    // Simple reranking based on text overlap
-    // In production, use a proper reranking model
-
-    const queryWords = new Set(
-        queryText.toLowerCase().split(/\s+/).filter(w => w.length > 3)
-    );
-
-    return results
-        .map((result) => {
-            const textWords = new Set(
-                result.text.toLowerCase().split(/\s+/).filter(w => w.length > 3)
-            );
-
-            // Calculate Jaccard similarity
-            const intersection = new Set(
-                [...queryWords].filter(w => textWords.has(w))
-            );
-            const union = new Set([...queryWords, ...textWords]);
-            const jaccardSimilarity = union.size ? intersection.size / union.size : 0;
-
-            // Combine with vector similarity (weighted average)
-            const combinedScore = result.similarity * 0.7 + jaccardSimilarity * 0.3;
-
-            return {
-                ...result,
-                similarity: combinedScore,
-            };
-        })
-        .sort((a, b) => b.similarity - a.similarity);
+export function searchSimilarChunks(queryText: string, options: SearchOptions = {}) {
+    return search(queryText, options, false);
 }
 
-/**
- * Search with reranking
- */
-export async function searchAndRerank(
-    queryText: string,
-    options: SearchOptions = {}
-): Promise<SearchResult[]> {
-    // Get initial results
-    const results = await searchSimilarChunks(queryText, {
-        ...options,
-        limit: (options.limit || 10) * 2, // Get more results for reranking
-    });
+export function hybridSearch(queryText: string, options: Filters = {}) {
+    return search(queryText, options, false);
+}
 
-    // Rerank results
-    const reranked = rerankResults(results, queryText);
+export function searchAndRerank(queryText: string, options: SearchOptions = {}) {
+    return search(queryText, options, true);
+}
 
-    // Return top N
-    return reranked.slice(0, options.limit || 10);
+// Keep combining marks attached to their letters (including Hindi vowels).
+function terms(text: string): Set<string> {
+    return new Set((text.normalize('NFC').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || [])
+        .filter(word => word.length > 2));
+}
+
+function overlap(words: Set<string>, text: string): number {
+    if (!words.size) return 0;
+    const passage = terms(text);
+    let common = 0;
+    for (const word of words) if (passage.has(word)) common++;
+    return common / (words.size + passage.size - common);
+}
+
+/** Rerank within a single embedding space using Jaccard overlap and cosine similarity. */
+export function rerankResults(results: SearchResult[], queryText: string): SearchResult[] {
+    const words = terms(queryText);
+    return results.map(result => ({
+        ...result,
+        similarity: result.similarity * 0.7 + overlap(words, result.text) * 0.3,
+    })).sort((a, b) => b.similarity - a.similarity);
 }

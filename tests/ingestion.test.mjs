@@ -36,7 +36,7 @@ test('a short PDF first page never contains the ending from page 2', async () =>
     assert.deepEqual(chunks.map(c => [c.page, c.text]), [[1, 'Prologue'], [2, ending]]);
 });
 
-async function ingest(buffer, fileType) {
+function ingestionFixture(buffer, fileType) {
     let run;
     class Queue {
         process(handler) { run = handler; }
@@ -48,9 +48,10 @@ async function ingest(buffer, fileType) {
         const status = /UPDATE\s+ingestion_jobs\s+SET\s+status\s*=\s*'([a-z]+)'/i.exec(sql);
         if (status) statuses.push(status[1]);
         if (/status\s*=\s*\$1/i.test(sql)) statuses.push(params[0]);
-        return { rows: [{id: '1', status: 'processing'}], rowCount: 1 };
+        return { rows: [{ id: '1', status: 'processing', embedding_model: 'gemini-embedding-001',
+            file_type: fileType, file_uri: 'fixture.' + fileType, attempt: 0 }], rowCount: 1 };
     };
-    service('ingestion', {
+    const worker = service('ingestion', {
         bull: Queue, '../db': { query, transaction: callback => callback({query}) },
         './storage.service': { downloadFile: async () => buffer },
         './parser.service': parser, './chunking.service': chunking,
@@ -62,6 +63,21 @@ async function ingest(buffer, fileType) {
             }
         },
     });
+    return { run, statuses, embedded, worker };
+}
+
+test('Gemini pacing accepts only whole numbers from 500 to 60000 milliseconds', () => {
+    const { worker: { geminiBatchDelayMs } } = ingestionFixture();
+    for (const invalid of [undefined, '', '499', '60001', '-1', '750.5', '1e3', '1000ms', ' 1000']) {
+        assert.equal(geminiBatchDelayMs(invalid), 500);
+    }
+    for (const valid of ['500', '750', '1250', '60000']) {
+        assert.equal(geminiBatchDelayMs(valid), Number(valid));
+    }
+});
+
+async function ingest(buffer, fileType) {
+    const { run, statuses, embedded } = ingestionFixture(buffer, fileType);
     const data = { jobId: '1', bookId: '2', fileUri: 'fixture.' + fileType, fileType };
     const [outcome] = await Promise.allSettled([run({ data })]);
     return { outcome, statuses, embedded };

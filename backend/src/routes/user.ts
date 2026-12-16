@@ -108,10 +108,12 @@ router.get('/library', authenticateToken, async (req: Request, res: Response) =>
         const result = await query(
             `SELECT b.id, b.title, b.author, b.language, b.total_pages, b.file_type, b.uploaded_by, b.created_at,
                     COALESCE(latest.status, 'completed') AS ingestion_status,
+                    CASE WHEN b.uploaded_by = $1 AND latest.status <> 'completed'
+                         THEN latest.id END AS ingestion_job_id,
                     (SELECT count(*)::int FROM characters c WHERE c.book_id = b.id) AS character_count
                FROM books b
                LEFT JOIN LATERAL (
-                   SELECT status FROM ingestion_jobs
+                   SELECT id, status FROM ingestion_jobs
                    WHERE book_id = b.id ORDER BY created_at DESC, id DESC LIMIT 1
                ) latest ON true
                WHERE b.uploaded_by = $1 OR COALESCE(latest.status, 'completed') = 'completed'
@@ -129,6 +131,7 @@ router.get('/library', authenticateToken, async (req: Request, res: Response) =>
                 totalPages: row.total_pages,
                 createdAt: row.created_at,
                 ingestionStatus: row.ingestion_status,
+                ingestionJobId: row.ingestion_job_id ?? undefined,
                 characterCount: row.character_count,
                 isOwner: row.uploaded_by === userId || row.uploaded_by === null, // Allow deletion if owner or orphan
                 uploadedBy: row.uploaded_by
@@ -208,10 +211,12 @@ router.get('/:userId/library', authenticateToken, async (req: Request, res: Resp
         const result = await query(
             `SELECT b.id, b.title, b.author, b.language, b.total_pages, b.file_type, b.created_at,
                     COALESCE(latest.status, 'completed') AS ingestion_status,
+                    CASE WHEN b.uploaded_by = $1 AND latest.status <> 'completed'
+                         THEN latest.id END AS ingestion_job_id,
                     (SELECT count(*)::int FROM characters c WHERE c.book_id = b.id) AS character_count
                FROM books b
                LEFT JOIN LATERAL (
-                   SELECT status FROM ingestion_jobs
+                   SELECT id, status FROM ingestion_jobs
                    WHERE book_id = b.id ORDER BY created_at DESC, id DESC LIMIT 1
                ) latest ON true
                WHERE b.uploaded_by = $1 ORDER BY b.created_at DESC`,
@@ -228,6 +233,7 @@ router.get('/:userId/library', authenticateToken, async (req: Request, res: Resp
                 totalPages: row.total_pages,
                 createdAt: row.created_at,
                 ingestionStatus: row.ingestion_status,
+                ingestionJobId: row.ingestion_job_id ?? undefined,
                 characterCount: row.character_count,
                 isOwner: true,
                 uploadedBy: userId,

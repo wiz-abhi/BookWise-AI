@@ -1,188 +1,138 @@
-# BookBuddy — Next-gen AI Book Companion
+<div align="center">
 
-A production-ready RAG-based web application that allows users to upload books and have context-aware, citation-backed conversations with an AI assistant powered by Gemini.
+<img src="docs/bookwise.svg" width="72" height="72" alt="BookWise open book logo">
 
-## 🚀 Features
+# BookWise
 
-- **Multi-format Support**: Upload PDF, EPUB, and TXT files
-- **Smart Ingestion**: Extract text from PDF, EPUB and TXT files. Run OCR on image-only PDFs before uploading
-- **RAG-Powered Chat**: Context-aware conversations with accurate citations
-- **User Memory**: Save quotes, preferences, and reading goals
-- **Persona Modes**: Switch between Scholar, Friend, and Quizzer personalities
-- **Vector Search**: Fast semantic search using PostgreSQL with pgvector
+**Ask about a scene, hear each character’s side, and find the passages behind the answer.**
 
-## 🛠️ Tech Stack
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+[![Node.js 22.3+](https://img.shields.io/badge/Node.js-22.3%2B-339933?logo=nodedotjs&logoColor=white)](backend/package.json)
+[![Next.js 16](https://img.shields.io/badge/Next.js-16-111111?logo=nextdotjs)](package.json)
+[![Gemini](https://img.shields.io/badge/AI-Gemini-6366F1?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
 
-### Frontend
-- **Next.js 16** with TypeScript and App Router
-- **Tailwind CSS 4** for styling
-- **Radix UI** for accessible components
-- **Zustand** for state management
-- **React Query** for data fetching
+[Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Documentation](#documentation)
 
-### Backend
-- **Node.js/TypeScript** with Express
-- **Neon DB** (Serverless PostgreSQL with pgvector)
-- **Gemini** for chat and character analysis
-- **Gemini embeddings** with 768 dimensions
-- **Bull** for job queue (Redis)
+</div>
 
-### Storage
-- Local filesystem (development)
-- Backblaze B2 (S3-compatible, optional)
+BookWise is a web reader for PDF, EPUB and TXT books. Upload a story, open it
+in your library and ask a question as you read. Companion uses your reading
+progress to limit which passages it brings into the conversation.
 
-## 📋 Prerequisites
+> [!NOTE]
+> Completed books are shared with everyone signed in to the same BookWise
+> instance. Only upload books you can share with that group.
 
-- Node.js 22.3+ and npm
-- Neon DB account (free tier available)
-- Gemini API key (Pro subscription recommended)
-- Docker and Docker Compose for Redis, or a reachable Redis instance
+## Why
 
-## 🏗️ Local Development Setup
+Why did the narrator hide the letter? You might remember a clue from an
+earlier chapter but want to avoid a plot summary that gives away the ending.
+Ask Companion, check the passages it found, then try the same scene from
+the perspective of the person who sent the letter.
 
-### 1. Clone and Install Dependencies
+## Features
 
-```bash
-# Install frontend dependencies
-npm install
+- **Companion.** Ask about events up to your current page and review the
+  passages retrieved for your question.
+- **Character Voice.** Talk to a character in the story. Each character has a
+  separate conversation.
+- **Motive.** Explore what might have led a character to make a decision.
+- **Multi-POV.** Compare how different characters might interpret the same scene.
+- **What-If.** Change a decision and explore how the story might unfold.
+- **Reading progress.** Pick up where you left off and save quotes to revisit later.
 
-# Install backend dependencies
-cd backend
-npm install
-cd ..
-```
+## Quick start
 
-### 2. Set Up Environment Variables
+You need Node.js 22.3 or newer, npm, PostgreSQL with pgvector
+(such as [Neon](https://neon.tech)), Redis and a
+[Gemini API key](https://aistudio.google.com/apikey). The included Docker
+Compose file can run Redis locally.
 
-For a new checkout, copy both templates. Do not overwrite existing configuration.
+1. Clone the repository and install both sets of dependencies.
 
-```bash
-cp env.example .env
-cp backend/.env.example backend/.env
-```
+   ```sh
+   git clone https://github.com/wiz-abhi/BookWise-AI.git
+   cd BookWise-AI
+   npm ci
+   npm --prefix backend ci
+   ```
 
-- Frontend: set `NEXT_PUBLIC_API_URL` in the root `.env` (locally, `http://localhost:3001/api`). Keep credentials out of public variables.
-- Backend: set `DATABASE_URL`, `REDIS_URL`, `GEMINI_API_KEY`, `FRONTEND_URL` and a stable random `JWT_SECRET` (at least 32 characters) in `backend/.env`. Use a secret manager for production. Changing the signing secret invalidates existing tokens.
-- Use `STORAGE_TYPE=local` for development or configure a private B2 bucket for shared storage.
+2. Copy the configuration templates on a fresh checkout.
 
-### 3. Create or upgrade the database
+   ```sh
+   cp env.example .env
+   cp backend/.env.example backend/.env
+   ```
 
-Use a dedicated PostgreSQL database with pgvector available, for example a [Neon](https://neon.tech) project. Set the backend's `DATABASE_URL` to the intended database, including TLS options for remote connections. **Back up existing databases before upgrading.** From the project root, after installing backend dependencies:
+   In `.env`, set `NEXT_PUBLIC_API_URL=http://localhost:3001/api`.
+   In `backend/.env`, set `DATABASE_URL`, `REDIS_URL`, `GEMINI_API_KEY`
+   and a stable, random `JWT_SECRET` of at least 32 characters. Use
+   `FRONTEND_URL=http://localhost:3000` and `STORAGE_TYPE=local` for development.
 
-```bash
-npm --prefix backend run migrate
-```
+3. Start Redis and apply the database migrations. Skip the Docker command
+   if you already have Redis running. Back up any existing database before
+   [upgrading](docs/DEPLOYMENT.md).
 
-Use the same command for new and existing installations. Running `schema.sql` alone omits character and reading-progress support. The migration runner converts legacy conversation IDs in place and records applied versions. See [migration and release notes](docs/DEPLOYMENT.md) for verification and recovery.
+   ```sh
+   docker compose up -d redis
+   npm --prefix backend run migrate
+   ```
 
-### 4. Start Docker Services
+4. Start the API from the repository root.
 
-Start Redis (required for ingestion) unless using an external instance:
+   ```sh
+   npm --prefix backend run dev
+   ```
 
-```bash
-docker-compose up -d
-```
+   In a second terminal at the repository root, start the reader.
 
-### 5. Run the Application
+   ```sh
+   npm run dev
+   ```
 
-```bash
-# Terminal 1: Start backend
-cd backend
-npm run dev
+5. Open [BookWise](http://localhost:3000), create an account and upload a
+   short book. Once processing finishes, open it from your library and ask
+   Companion about the first page.
 
-# Terminal 2: Start frontend
-npm run dev
-```
+## How it works
 
-The application will be available at:
-- Frontend: http://localhost:3000
-- Backend API: http://localhost:3001
+The Next.js reader sends uploads to an Express API. A Bull worker uses
+Redis to manage indexing jobs. It extracts text, splits it into passages
+and stores Gemini embeddings in PostgreSQL with pgvector. Original files
+can live on disk or in a private Backblaze B2 bucket.
 
-## 📁 Project Structure
+For each question, BookWise searches for relevant passages and sends them
+to Gemini with the question. The passage cards let you check the model’s
+interpretation against the text. They do not guarantee every claim is correct.
 
-```
-bookbuddy/
-├── app/                    # Next.js app directory
-│   ├── chat/              # Chat interface
-│   ├── upload/            # File upload page
-│   └── library/           # Book library
-├── components/            # React components
-│   ├── chat/             # Chat-related components
-│   ├── upload/           # Upload components
-│   └── quotes/           # Quotes panel
-├── lib/                   # Utility functions
-├── backend/              # Express backend
-│   └── src/
-│       ├── server.ts     # Main server file
-│       ├── db/           # Database connection and schema
-│       ├── routes/       # API routes
-│       ├── services/     # Business logic
-│       └── middleware/   # Express middleware
-├── docker-compose.yml    # Docker services
-└── env.example          # Environment variables template
-```
+PDF citations use page numbers. Run OCR on scanned PDFs before uploading.
+The reader displays EPUB chapters as plain text and divides TXT files into
+500-word sections.
 
-## 🔧 Available Scripts
+## Documentation
 
-### Frontend
-- `npm run dev` - Start development server
-- `npm run build` - Build for production
-- `npm start` - Start production server
-- `npm run lint` - Run ESLint
+| Topic | Guide |
+| --- | --- |
+| Configuration | [Frontend](env.example) and [backend](backend/.env.example) |
+| Authentication and endpoints | [API reference](docs/API.md) |
+| Database upgrades and releases | [Deployment guide](docs/DEPLOYMENT.md) |
+| Reader checks and known limits | [Stability notes](docs/STABILITY.md) |
+| Offline regression tests | [Test guide](tests/README.md) |
 
-### Backend
-- `npm run dev` - Start development server with hot reload
-- `npm run migrate` - Apply pending database migrations and validate the schema
-- `npm run build` - Compile TypeScript
-- `npm start` - Start production server
-- `npm test` - Run tests
+## Contributing
 
-## 🌐 API Endpoints
+Run the checks from the repository root before opening a pull request.
 
-For authenticated requests send `Authorization: Bearer <token>` using a token returned by `POST /api/auth/login`.
-
-- `GET /health` - Process liveness
-- `GET /ready` - Readiness, including the migrated database schema and Redis
-- `POST /api/upload` - Upload a book
-- `GET /api/ingest/status/:jobId` - Check ingestion status
-- `POST /api/query` - Query with RAG
-- `POST /api/chat/:convId/message` - Send chat message
-- `GET /api/book/:id/file` - Get the original book file
-- `GET /api/book/:id/pages/:page` - Read an EPUB chapter or TXT section
-- `GET /api/book/:id/quotes` - Get the signed-in user’s saved quotes
-- `POST /api/user/memory` - Save user preferences
-
-## 🧪 Testing
-
-```bash
-# From the repository root after installing both dependency sets
+```sh
+npm run lint
 npm test
+npm --prefix backend run build
+npm run build
 ```
 
-The [offline regressions](tests/README.md) exercise real parser code and fixture-driven API and chat behavior without production services.
+For changes to uploads, reading progress or chat, include the
+[smoke checks](docs/STABILITY.md) you ran with a real book.
 
-## 🚢 Deployment
+## License
 
-Follow the [database migration and release checklist](docs/DEPLOYMENT.md). Building or starting the app does not apply database changes. For this release, see the [BookWise stability smoke checks](docs/STABILITY.md).
-
-## 📝 Environment Variables
-
-See `env.example` (frontend) and `backend/.env.example` (server).
-
-## 🤝 Contributing
-
-Contributions are welcome! Please read our contributing guidelines first.
-
-## 📄 License
-
-MIT License - see LICENSE file for details.
-
-## 🙏 Acknowledgments
-
-- Built with [Gemini AI](https://ai.google.dev/)
-- Database powered by [Neon](https://neon.tech)
-- Vector search with [pgvector](https://github.com/pgvector/pgvector)
-
----
-
-**Note**: This project requires a Gemini API key. Get yours at [Google AI Studio](https://makersuite.google.com/app/apikey).
+BookWise is released under the MIT License.
